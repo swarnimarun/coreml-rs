@@ -8,20 +8,20 @@ use coreml_rs::{
 };
 use ndarray::Array;
 
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let model = CoreMLModel::load_path("model.mlpackage", &ModelOptions::default())?;
-let mut inputs = FeatureMap::new();
-inputs.insert(
-    "input".into(),
-    FeatureValue::MultiArray(MLArray::from(Array::from_vec(vec![1.0_f32, 2.0, 3.0]).into_dyn())),
-);
-let outputs = model.predict(&inputs, &PredictOptions::default())?;
-if let Some(FeatureValue::MultiArray(array)) = outputs.get("output") {
-    let tensor = array.clone().try_into_f32()?;
-    println!("{:?}", tensor.as_slice());
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+  let model = CoreMLModel::load_path("model.mlpackage", &ModelOptions::default())?;
+  let mut inputs = FeatureMap::new();
+  inputs.insert(
+      "input".into(),
+      FeatureValue::MultiArray(MLArray::from(Array::from_vec(vec![1.0_f32, 2.0, 3.0]).into_dyn())),
+  );
+  let outputs = model.predict(&inputs, &PredictOptions::default())?;
+  if let Some(FeatureValue::MultiArray(array)) = outputs.get("output") {
+      let tensor = array.clone().try_into_f32()?;
+      println!("{:?}", tensor.as_slice());
+  }
+  Ok(())
 }
-# Ok(())
-# }
 ```
 
 ## Highlights
