@@ -3,8 +3,19 @@ name = "coreml-rs"
 version = "2.0.0"
 edition = "2021"
 description = "Rust-first Core ML bindings on macOS using Apple's Objective-C frameworks via objc2"
-license-file = "LICENSE"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/swarnimarun/coreml-rs"
+homepage = "https://github.com/swarnimarun/coreml-rs"
+documentation = "https://docs.rs/coreml-rs"
+keywords = ["coreml", "macos", "ml", "apple", "objc2"]
+categories = ["api-bindings", "os::macos-apis"]
 rust-version = "1.88"
+
+[package.metadata.docs.rs]
+default-target = "aarch64-apple-darwin"
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+all-features = true
 
 [features]
 default = ["cache", "metal"]
