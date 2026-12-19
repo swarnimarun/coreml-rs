@@ -1,27 +1,15 @@
 //! Inspect a model's anticipated device placement and observed request metrics.
 //! Run: cargo run --release --example compute_plan -- MODEL
-use coreml_rs::{Model, ModelOptions, PlanStructure};
-use std::{error::Error, path::Path};
+use coreml_rs::{CoreMLModel, ModelOptions, PlanStructure};
+use std::error::Error;
 
 fn main() -> Result<(), Box<dyn Error>> {
     let path = std::env::args()
         .nth(1)
         .ok_or("usage: compute_plan <model.mlmodel|model.mlpackage|model.mlmodelc>")?;
-    let compiled = if Path::new(&path)
-        .extension()
-        .is_some_and(|v| v == "mlmodelc")
-    {
-        None
-    } else {
-        Some(Model::compile(&path)?)
-    };
-    let model = match compiled.as_ref() {
-        Some(compiled) => compiled.load(ModelOptions::default())?,
-        None => Model::load(&path, ModelOptions::default())?,
-    };
-    // The library does not require a particular async runtime. This example
-    // uses futures-executor, which is a development dependency of this repo.
-    let plan = futures_executor::block_on(model.compute_plan())?;
+    let opts = ModelOptions::default();
+    let model = CoreMLModel::load_path(path, &opts)?;
+    let plan = model.compute_plan_detailed(&opts)?;
     match plan.structure {
         PlanStructure::NeuralNetwork { layers } => {
             println!("{} neural-network layers", layers.len());

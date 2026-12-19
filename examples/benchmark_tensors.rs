@@ -1,7 +1,12 @@
 //! Diagnostic microbenchmark using the same tiny ReLU network as `tensors`.
 //! This is not representative of a large model. Run in release mode.
 mod support;
-use coreml_rs::{ComputeUnits, FeatureValue, Inputs, Model, ModelOptions, MultiArray, Tensor};
+
+use coreml_rs::{
+    BufferPool, ComputePlatform, CoreMLModel, FeatureMap, FeatureValue, MLArray, MLDataType,
+    ModelOptions, OutputBuffers, PredictOptions,
+};
+use ndarray::Array;
 use std::{error::Error, time::Instant};
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -9,40 +14,42 @@ fn main() -> Result<(), Box<dyn Error>> {
     let path = tmp.path().join("relu.mlmodel");
     std::fs::write(&path, support::MODEL)?;
     let start = Instant::now();
-    let compiled = Model::compile(path)?;
-    let model = compiled.load(ModelOptions {
-        compute_units: ComputeUnits::CpuAndGpu,
+    let opts = ModelOptions {
+        compute_platform: ComputePlatform::CpuAndGpu,
         ..Default::default()
-    })?;
-    println!("compile + load: {:?}", start.elapsed());
-    let make = || -> Result<Inputs, Box<dyn Error>> {
-        let tensor = Tensor::from_vec(vec![3], vec![1f32, -2., 3.])?;
-        Ok(Inputs::new().with(
-            "input",
-            FeatureValue::multi_array(&MultiArray::from_tensor(&tensor)?),
-        ))
     };
-    for _ in 0..10 {
-        model.predict(&make()?)?;
-    }
-    let start = Instant::now();
-    for _ in 0..1000 {
-        let output = model.predict(&make()?)?;
-        std::hint::black_box(output.multi_array("output")?.to_tensor::<f32>()?);
-    }
-    println!("v2 1000 fresh inputs, copied output: {:?}", start.elapsed());
-    let input = make()?.prepare()?;
-    for _ in 0..10 {
-        model.predict_prepared(&input, None)?;
-    }
-    let start = Instant::now();
-    for _ in 0..1000 {
-        let output = model.predict_prepared(&input, None)?;
-        std::hint::black_box(output.multi_array("output")?.to_tensor::<f32>()?);
-    }
-    println!(
-        "v2 1000 prepared inputs, copied output: {:?}",
-        start.elapsed()
+    let model = CoreMLModel::load_path(path, &opts)?;
+    println!("compile + load: {:?}", start.elapsed());
+
+    let mut inputs = FeatureMap::new();
+    inputs.insert(
+        "input".into(),
+        FeatureValue::MultiArray(MLArray::from(
+            Array::from_vec(vec![1f32, -2., 3.]).into_dyn(),
+        )),
     );
+    let pred = PredictOptions::default();
+    for _ in 0..10 {
+        model.predict(&inputs, &pred)?;
+    }
+    let start = Instant::now();
+    for _ in 0..1000 {
+        let output = model.predict(&inputs, &pred)?;
+        std::hint::black_box(output);
+    }
+    println!("1000 owned predictions: {:?}", start.elapsed());
+
+    let pool = BufferPool::new(4);
+    let mut buffers = OutputBuffers::with_pool(pool);
+    buffers.checkout_into("output", MLDataType::F32, 3)?;
+    for _ in 0..10 {
+        model.predict_into_buffers(&inputs, &mut buffers, &pred)?;
+    }
+    let start = Instant::now();
+    for _ in 0..1000 {
+        let output = model.predict_into_buffers(&inputs, &mut buffers, &pred)?;
+        std::hint::black_box(output);
+    }
+    println!("1000 buffered predictions: {:?}", start.elapsed());
     Ok(())
 }

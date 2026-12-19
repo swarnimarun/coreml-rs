@@ -1,839 +1,1060 @@
-use crate::MetricsHandle;
-use crate::{Error, Inputs, ModelMetrics, MultiArray, Outputs, PreparedInputs, Result};
-use objc2::{
-    rc::Retained,
-    runtime::{AnyClass, AnyObject, NSObjectProtocol, ProtocolObject},
-    AnyThread,
+use std::cell::Cell;
+use std::fmt;
+use std::marker::PhantomData;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
+
+use objc2::rc::Retained;
+use objc2_core_ml::{MLModel, MLState};
+
+use crate::batch::{run_batch_partial, run_batch_with_policy, BatchDataSource};
+use crate::error::{CoreMLError, LoadSource, MLModelErrorCode};
+use crate::metrics::{MetricsHandle, ModelMetrics};
+use crate::options::{ComputePlatform, FallbackPolicy, ModelOptions, PredictOptions};
+use crate::pool::OutputBuffers;
+use crate::sys::availability::with_pool;
+use crate::sys::compile::{compile_and_persist, compile_model};
+use crate::sys::compute::{
+    all_compute_devices as sys_all_compute_devices,
+    available_compute_devices as sys_available_compute_devices, load_compute_plan,
+    load_compute_plan_detailed, load_model_structure, ComputeDeviceInfo, ComputePlan,
+    ComputePlanSummary, ModelStructureSummary,
 };
-use objc2_core_ml::{
-    MLArrayBatchProvider, MLBatchProvider, MLComputeUnits, MLFeatureDescription, MLFeatureProvider,
-    MLFeatureType, MLModel, MLModelConfiguration, MLMultiArrayShapeConstraintType,
-    MLPredictionOptions, MLState,
+use crate::sys::model::{
+    asset_from_package, asset_from_spec_bytes, build_model_configuration, build_output_meta,
+    compiled_url, describe_model, inspect_asset_functions, load_model_from_asset,
+    load_model_from_url, new_state as sys_new_state, next_model_id, predict_batch_native,
+    predict_into_buffers_sync, predict_sync, predict_with_timeout as sys_predict_with_timeout,
+    predict_with_timeout_owned as sys_predict_with_timeout_owned, read_package_dir, state_schema,
+    validate_compiled_dir, AssetBundle, OutputMeta,
 };
-use objc2_foundation::{NSArray, NSDictionary, NSProcessInfo, NSRange, NSString, NSURL};
-use objc2_metal::MTLDevice;
-use std::{
-    ffi::{CStr, CString},
-    os::unix::ffi::{OsStrExt, OsStringExt},
-    path::{Path, PathBuf},
-    rc::Rc,
-};
+use crate::sys::url::path_to_file_url;
+use crate::types::{FeatureMap, ModelDescription};
 
-/// Hardware categories Core ML is allowed to use. Core ML decides placement.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ComputeUnits {
-    CpuOnly,
-    CpuAndGpu,
-    CpuAndNeuralEngine,
-    #[default]
-    All,
-}
-
-/// Load-time configuration.
-#[derive(Clone, Debug, Default)]
-pub struct ModelOptions {
-    pub compute_units: ComputeUnits,
-    pub allow_low_precision_accumulation_on_gpu: bool,
-    /// Label visible to Instruments on macOS 13 and later.
-    pub display_name: Option<String>,
-    /// Named function in a multifunction model, supported on macOS 15 and later.
-    pub function_name: Option<String>,
-}
-
-/// Optional output buffers proposed to Core ML for a prediction.
-/// Core ML may ignore a backing. Compare the returned array with the proposed
-/// array using `MultiArray::is_same_object` before assuming it was used.
-#[derive(Clone, Debug, Default)]
-pub struct PredictionOptions {
-    output_backings: std::collections::BTreeMap<String, MultiArray>,
-}
-impl PredictionOptions {
-    pub fn new() -> Self {
-        Self::default()
-    }
-    pub fn with_output(mut self, name: impl Into<String>, array: MultiArray) -> Self {
-        self.output_backings.insert(name.into(), array);
-        self
-    }
-    fn native(&self) -> Retained<MLPredictionOptions> {
-        let names: Vec<_> = self
-            .output_backings
-            .keys()
-            .map(|s| NSString::from_str(s))
-            .collect();
-        let keys: Vec<_> = names.iter().map(|s| &**s).collect();
-        let objects: Vec<&AnyObject> = self
-            .output_backings
-            .values()
-            .map(|v| AsRef::<AnyObject>::as_ref(&*v.0))
-            .collect();
-        let dict = NSDictionary::from_slices(&keys, &objects);
-        // SAFETY: every dictionary value is an MLMultiArray, as required by Core ML.
-        unsafe {
-            let options = MLPredictionOptions::new();
-            options.setOutputBackings(&dict);
-            options
-        }
-    }
-}
-
-/// Runtime features and system-wide capacity, not per-model hardware usage.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Capabilities {
-    pub macos_version: (u32, u32, u32),
-    pub stateful_prediction: bool,
-    pub cpu_and_neural_engine: bool,
-    pub compute_device_enumeration: bool,
-    /// Core ML compute plans are available on macOS 14.4 and later.
-    pub compute_plan: bool,
-    /// In-memory specifications are supported on macOS 13 and later.
-    pub in_memory_model: bool,
-    /// In-memory ML Program blob mappings require macOS 15 and later.
-    pub in_memory_blobs: bool,
-    pub physical_memory_bytes: u64,
-    pub logical_cpu_count: usize,
-    pub active_cpu_count: usize,
-    /// Current system thermal pressure, not attribution to this model.
-    pub thermal_state: ThermalState,
-    /// Devices Core ML may use, or None when enumeration is unavailable.
-    pub compute_devices: Option<Vec<ComputeDevice>>,
-}
-pub(crate) fn macos_version() -> (u32, u32, u32) {
-    static VERSION: std::sync::OnceLock<(u32, u32, u32)> = std::sync::OnceLock::new();
-    *VERSION.get_or_init(|| {
-        let version = NSProcessInfo::processInfo().operatingSystemVersion();
-        (
-            version.majorVersion as u32,
-            version.minorVersion as u32,
-            version.patchVersion as u32,
-        )
-    })
-}
-impl Capabilities {
-    pub fn current() -> Self {
-        let info = NSProcessInfo::processInfo();
-        let v = macos_version();
-        Self {
-            macos_version: v,
-            stateful_prediction: v >= (15, 0, 0),
-            cpu_and_neural_engine: v >= (13, 0, 0),
-            compute_device_enumeration: v >= (14, 0, 0),
-            compute_plan: v >= (14, 4, 0),
-            in_memory_model: v >= (13, 0, 0),
-            in_memory_blobs: v >= (15, 0, 0),
-            physical_memory_bytes: info.physicalMemory(),
-            logical_cpu_count: info.processorCount(),
-            active_cpu_count: info.activeProcessorCount(),
-            thermal_state: ThermalState::from(info.thermalState().0),
-            compute_devices: if v >= (14, 0, 0) {
-                Some(compute_devices())
-            } else {
-                None
-            },
-        }
-    }
-}
-
-/// Current operating system thermal pressure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ThermalState {
-    Nominal,
-    Fair,
-    Serious,
-    Critical,
-    Unknown(isize),
-}
-impl From<isize> for ThermalState {
-    fn from(value: isize) -> Self {
-        match value {
-            0 => Self::Nominal,
-            1 => Self::Fair,
-            2 => Self::Serious,
-            3 => Self::Critical,
-            n => Self::Unknown(n),
-        }
-    }
-}
-
-/// Devices visible to Core ML. GPU memory is a performance recommendation,
-/// not a reservation, hard limit, or measurement of current usage.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ComputeDevice {
-    Cpu,
-    NeuralEngine {
-        total_cores: usize,
-    },
-    Gpu {
-        name: String,
-        recommended_working_set_bytes: u64,
-        unified_memory: bool,
-    },
-    Unknown,
-}
-
-fn compute_devices() -> Vec<ComputeDevice> {
-    // SAFETY: the caller checked the macOS 14 availability of this selector.
-    let devices = unsafe { MLModel::availableComputeDevices() };
-    devices
-        .iter()
-        .map(|device| describe_compute_device(&device))
-        .collect()
-}
-
-pub(crate) fn describe_compute_device(
-    device: &ProtocolObject<dyn objc2_core_ml::MLComputeDeviceProtocol>,
-) -> ComputeDevice {
-    let class = |name: &'static [u8]| {
-        AnyClass::get(CStr::from_bytes_with_nul(name).expect("static class name"))
-    };
-    let cpu = class(b"MLCPUComputeDevice\0");
-    let gpu = class(b"MLGPUComputeDevice\0");
-    let ane = class(b"MLNeuralEngineComputeDevice\0");
-    if cpu.is_some_and(|c| device.isKindOfClass(c)) {
-        ComputeDevice::Cpu
-    } else if ane.is_some_and(|c| device.isKindOfClass(c)) {
-        // SAFETY: this object is a Core ML Neural Engine device.
-        let count: isize = unsafe { objc2::msg_send![device, totalCoreCount] };
-        ComputeDevice::NeuralEngine {
-            total_cores: count.max(0) as usize,
-        }
-    } else if gpu.is_some_and(|c| device.isKindOfClass(c)) {
-        // SAFETY: this object is a Core ML GPU device and returns an MTLDevice.
-        let metal: Option<Retained<ProtocolObject<dyn MTLDevice>>> =
-            unsafe { objc2::msg_send![device, metalDevice] };
-        match metal {
-            Some(metal) => ComputeDevice::Gpu {
-                name: metal.name().to_string(),
-                recommended_working_set_bytes: metal.recommendedMaxWorkingSetSize(),
-                unified_memory: metal.hasUnifiedMemory(),
-            },
-            None => ComputeDevice::Unknown,
-        }
-    } else {
-        ComputeDevice::Unknown
-    }
-}
-
-fn file_url(path: &Path) -> Result<Retained<NSURL>> {
-    let bytes = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| Error::InvalidPath(path.to_owned()))?;
-    // SAFETY: the C string is NUL-terminated and remains alive during the call.
-    Ok(unsafe {
-        NSURL::fileURLWithFileSystemRepresentation_isDirectory_relativeToURL(
-            std::ptr::NonNull::new_unchecked(bytes.as_ptr() as *mut _),
-            path.is_dir(),
-            None,
-        )
-    })
-}
-
-fn model_configuration(options: &ModelOptions) -> Result<Retained<MLModelConfiguration>> {
-    let version = macos_version();
-    if options.compute_units == ComputeUnits::CpuAndNeuralEngine && version < (13, 0, 0) {
-        return Err(Error::Unsupported(
-            "CPU and Neural Engine requires macOS 13",
-        ));
-    }
-    if options.display_name.is_some() && version < (13, 0, 0) {
-        return Err(Error::Unsupported("model display name requires macOS 13"));
-    }
-    if options.function_name.is_some() && version < (15, 0, 0) {
-        return Err(Error::Unsupported("named model functions require macOS 15"));
-    }
-    // SAFETY: every selector is available on the checked OS version.
-    unsafe {
-        let config = MLModelConfiguration::new();
-        let units = match options.compute_units {
-            ComputeUnits::CpuOnly => MLComputeUnits::CPUOnly,
-            ComputeUnits::CpuAndGpu => MLComputeUnits::CPUAndGPU,
-            ComputeUnits::CpuAndNeuralEngine => MLComputeUnits::CPUAndNeuralEngine,
-            ComputeUnits::All => MLComputeUnits::All,
-        };
-        config.setComputeUnits(units);
-        if let Some(name) = options.display_name.as_deref() {
-            config.setModelDisplayName(Some(&NSString::from_str(name)));
-        }
-        if let Some(name) = options.function_name.as_deref() {
-            config.setFunctionName(Some(&NSString::from_str(name)));
-        }
-        config
-            .setAllowLowPrecisionAccumulationOnGPU(options.allow_low_precision_accumulation_on_gpu);
-        Ok(config)
-    }
-}
-
-/// A compiled model in a temporary directory owned by this value.
-/// Persist it explicitly before dropping it if it must survive the process.
+/// Result of [`CoreMLModel::predict_into_buffers`].
 #[derive(Debug)]
-pub struct CompiledModel {
-    _directory: std::sync::Arc<tempfile::TempDir>,
-    path: PathBuf,
-}
-impl AsRef<Path> for CompiledModel {
-    fn as_ref(&self) -> &Path {
-        &self.path
-    }
-}
-impl CompiledModel {
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-    /// Load while retaining the temporary compiled artifact for the model's lifetime.
-    pub fn load(&self, options: ModelOptions) -> Result<Model> {
-        let mut model = Model::load(&self.path, options)?;
-        // The newly created model has exactly one owner at this point.
-        if let ModelSource::File { artifact, .. } = &mut Rc::get_mut(&mut model.0)
-            .expect("newly loaded model is unique")
-            .source
-        {
-            *artifact = Some(self._directory.clone());
-        }
-        Ok(model)
-    }
-    /// Copy the compiled directory to a new destination. Existing files are not overwritten.
-    pub fn persist(&self, destination: impl AsRef<Path>) -> Result<()> {
-        let destination = destination.as_ref();
-        std::fs::create_dir(destination).map_err(|e| Error::io("persist compiled model", e))?;
-        if let Err(error) = copy_directory_contents(&self.path, destination) {
-            // Only remove the directory this call created; existing destinations
-            // are rejected by create_dir before this point.
-            let _ = std::fs::remove_dir_all(destination);
-            return Err(Error::io("persist compiled model", error));
-        }
-        Ok(())
-    }
-}
-fn copy_directory_contents(source: &Path, dest: &Path) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(source)? {
-        let entry = entry?;
-        let target = dest.join(entry.file_name());
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            std::fs::create_dir(&target)?;
-            copy_directory_contents(&entry.path(), &target)?;
-        } else if kind.is_file() {
-            std::fs::copy(entry.path(), target)?;
-        } else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "compiled model contains a non-regular file",
-            ));
-        }
-    }
-    Ok(())
+pub enum BackedPredictOutput {
+    /// Core ML wrote every output directly into the caller's [`OutputBuffers`]
+    /// with zero copy-out.
+    InBuffers,
+    /// Core ML rejected `outputBackings` or allocated its own output buffer(s);
+    /// the owned results are returned here so no data is lost.
+    Owned(FeatureMap),
 }
 
-/// Core ML feature kinds, retaining unknown values for forward compatibility.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FeatureType {
-    Int64,
-    Double,
-    String,
-    Image,
-    MultiArray,
-    Dictionary,
-    Sequence,
-    State,
-    Unknown(isize),
-}
-impl From<MLFeatureType> for FeatureType {
-    fn from(t: MLFeatureType) -> Self {
-        match t {
-            MLFeatureType::Int64 => Self::Int64,
-            MLFeatureType::Double => Self::Double,
-            MLFeatureType::String => Self::String,
-            MLFeatureType::Image => Self::Image,
-            MLFeatureType::MultiArray => Self::MultiArray,
-            MLFeatureType::Dictionary => Self::Dictionary,
-            MLFeatureType::Sequence => Self::Sequence,
-            MLFeatureType::State => Self::State,
-            _ => Self::Unknown(t.0),
-        }
-    }
-}
-/// Shape constraints as reported by Core ML. Range uses NSRange semantics:
-/// `location` is inclusive and `length` is the number of allowed values.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ShapeConstraint {
-    Unspecified,
-    Enumerated(Vec<Vec<usize>>),
-    Range(Vec<(usize, usize)>),
-    Unknown(isize),
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FeatureDescription {
-    pub name: String,
-    pub feature_type: FeatureType,
-    pub optional: bool,
-    /// Default multiarray shape.
-    pub shape: Option<Vec<usize>>,
-    pub shape_constraint: Option<ShapeConstraint>,
-    /// Raw Core ML multiarray dtype value, when applicable.
-    pub data_type: Option<isize>,
-    /// Default width, height and required Core Video pixel format.
-    pub image: Option<ImageConstraint>,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ImageConstraint {
-    pub width: usize,
-    pub height: usize,
-    pub pixel_format: u32,
-}
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ModelDescription {
-    pub inputs: Vec<FeatureDescription>,
-    pub outputs: Vec<FeatureDescription>,
-}
-fn feature_descriptions(
-    dict: &NSDictionary<NSString, MLFeatureDescription>,
-) -> Vec<FeatureDescription> {
-    let (keys, values) = dict.to_vecs();
-    let mut descriptions: Vec<_> = keys
-        .iter()
-        .zip(values.iter())
-        .map(|(name, value)| {
-            // SAFETY: all objects are retained model descriptions from Core ML.
-            unsafe {
-                let constraint = value.multiArrayConstraint();
-                FeatureDescription {
-                    name: name.to_string(),
-                    feature_type: value.r#type().into(),
-                    optional: value.isOptional(),
-                    shape: constraint
-                        .as_ref()
-                        .map(|c| c.shape().iter().map(|n| n.unsignedIntegerValue()).collect()),
-                    shape_constraint: constraint.as_ref().map(|c| shape_constraint(c)),
-                    data_type: constraint.as_ref().map(|c| c.dataType().0),
-                    image: value.imageConstraint().map(|c| ImageConstraint {
-                        width: c.pixelsWide().max(0) as usize,
-                        height: c.pixelsHigh().max(0) as usize,
-                        pixel_format: c.pixelFormatType(),
-                    }),
-                }
-            }
-        })
-        .collect();
-    descriptions.sort_by(|a, b| a.name.cmp(&b.name));
-    descriptions
+/// Mutable inference state for stateful Core ML models (macOS 15+).
+///
+/// `ModelState` is `Send` but intentionally `!Sync`: Apple's `MLState.h` forbids
+/// concurrent prediction calls sharing the same `MLState` instance.
+pub struct ModelState {
+    inner: Retained<MLState>,
+    state_family: Arc<()>,
+    live_states: Arc<AtomicUsize>,
+    _not_sync: PhantomData<Cell<()>>,
 }
 
-fn shape_constraint(array: &objc2_core_ml::MLMultiArrayConstraint) -> ShapeConstraint {
-    // SAFETY: shape constraints and NSRange values are documented Core ML types.
-    unsafe {
-        let constraint = array.shapeConstraint();
-        match constraint.r#type() {
-            MLMultiArrayShapeConstraintType::Unspecified => ShapeConstraint::Unspecified,
-            MLMultiArrayShapeConstraintType::Enumerated => ShapeConstraint::Enumerated(
-                constraint
-                    .enumeratedShapes()
-                    .iter()
-                    .map(|shape| shape.iter().map(|n| n.unsignedIntegerValue()).collect())
-                    .collect(),
-            ),
-            MLMultiArrayShapeConstraintType::Range => ShapeConstraint::Range(
-                constraint
-                    .sizeRangeForDimension()
-                    .iter()
-                    .map(|value| {
-                        let range: NSRange = objc2::msg_send![&*value, rangeValue];
-                        (range.location, range.length)
-                    })
-                    .collect(),
-            ),
-            other => ShapeConstraint::Unknown(other.0),
-        }
+// SAFETY: ownership may move between threads, while `!Sync` prevents concurrent
+// shared access.
+unsafe impl Send for ModelState {}
+
+impl Drop for ModelState {
+    fn drop(&mut self) {
+        self.live_states.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-fn state_schema(
-    model: &MLModel,
-) -> Result<std::collections::BTreeMap<String, (Vec<usize>, isize)>> {
-    // SAFETY: callers check macOS 15 and hold the model and descriptions alive.
-    unsafe {
-        let descriptions = model.modelDescription().stateDescriptionsByName();
-        let (names, values) = descriptions.to_vecs();
-        names
-            .iter()
-            .zip(values.iter())
-            .map(|(name, value)| {
-                let constraint = value
-                    .stateConstraint()
-                    .ok_or(Error::ModelLoad("missing state constraint"))?;
-                let shape = constraint
-                    .bufferShape()
-                    .iter()
-                    .map(|n| n.unsignedIntegerValue())
-                    .collect();
-                Ok((name.to_string(), (shape, constraint.dataType().0)))
-            })
-            .collect()
+impl fmt::Debug for ModelState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ModelState").finish()
+    }
+}
+
+struct OwnedCompiledDir(PathBuf);
+
+impl Drop for OwnedCompiledDir {
+    fn drop(&mut self) {
+        let _ = crate::sys::compile::remove_path(&self.0);
     }
 }
 
 #[derive(Clone)]
 enum ModelSource {
-    File {
-        url: Retained<NSURL>,
-        artifact: Option<std::sync::Arc<tempfile::TempDir>>,
+    CompiledPath(PathBuf),
+    CompiledUrl(String),
+    Asset {
+        bundle: Arc<AssetBundle>,
+        source_info: LoadSource,
     },
-    Memory(std::sync::Arc<crate::memory::MemoryBuffers>),
 }
-struct ModelInner {
-    native: Retained<MLModel>,
+
+struct ActiveModel {
+    id: u64,
+    platform: ComputePlatform,
+    model: Retained<MLModel>,
+    output_meta: Arc<OutputMeta>,
+}
+
+struct CoreMLModelInner {
+    active: RwLock<ActiveModel>,
+    reload_lock: Mutex<()>,
     metrics: MetricsHandle,
+    state_family: Arc<()>,
+    live_states: Arc<AtomicUsize>,
+    compiled_path: Option<PathBuf>,
+    owned_compiled_dir: Option<Arc<OwnedCompiledDir>>,
+    load_timeout: Option<Duration>,
+    function_names_cache: OnceLock<Vec<String>>,
+    description: ModelDescription,
+    fallback_order: Vec<ComputePlatform>,
+    retry_on_predict: bool,
     source: ModelSource,
-    options: ModelOptions,
-    state_family: Rc<()>,
+    model_opts: ModelOptions,
 }
-/// A loaded model. Clones share the native model and metrics. It is deliberately
-/// not Send or Sync until native object concurrency is proven safe.
+
+// SAFETY: Apple documents `MLModel` as safe for concurrent `predictionFromFeatures:`
+// calls. `active` synchronizes short swaps, `reload_lock` serializes lazy
+// fallback reloads without blocking healthy readers, `source` and `model_opts`
+// are immutable after initialization, `metrics` is synchronized via `Mutex`,
+// `live_states` is atomic, and all metadata fields are immutable.
+unsafe impl Send for CoreMLModelInner {}
+unsafe impl Sync for CoreMLModelInner {}
+
+/// Cloneable, thread-safe Core ML model handle (`Send + Sync`).
+///
+/// Clones share the underlying `MLModel` and [`MetricsHandle`]. Predictions
+/// take `&self`, so a single `CoreMLModel` (or `Arc<CoreMLModel>`) can serve
+/// multiple threads concurrently. The active `MLModel` handle is cloned out of
+/// a short read lock so inference itself executes without holding any lock.
+///
+/// Temporary `.mlmodelc` directories created by uncached [`Self::load_path`]
+/// calls are removed when the last handle (including any sibling loaded via
+/// [`Self::load_function_sharing_state`]) is dropped; caller-owned `.mlmodelc`
+/// and cached directories are never deleted.
 #[derive(Clone)]
-pub struct Model(Rc<ModelInner>);
+pub struct CoreMLModel(Arc<CoreMLModelInner>);
 
-/// State is tied to its creating model and functions explicitly loaded from that
-/// model with matching state schemas. Predictions require mutable access.
-pub struct State {
-    native: Retained<MLState>,
-    model: Rc<ModelInner>,
+impl fmt::Debug for CoreMLModel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CoreMLModel")
+            .field("active_platform", &self.active_compute_units())
+            .field("compiled_path", &self.0.compiled_path)
+            .field(
+                "inputs",
+                &self.0.description.inputs.keys().collect::<Vec<_>>(),
+            )
+            .field(
+                "outputs",
+                &self.0.description.outputs.keys().collect::<Vec<_>>(),
+            )
+            .finish()
+    }
 }
 
-impl Model {
-    pub(crate) fn is_exclusively_owned(&self) -> bool {
-        Rc::strong_count(&self.0) == 1
+impl CoreMLModel {
+    /// Loads a caller-owned `.mlmodelc` directory directly without modifying,
+    /// copying, or caching it. Supports Apple-encrypted models when the host app
+    /// is authorized.
+    pub fn load_compiled(path: impl AsRef<Path>, opts: &ModelOptions) -> Result<Self, CoreMLError> {
+        let load_started = Instant::now();
+        let path = path.as_ref();
+        validate_compiled_dir(path)?;
+        let source_info = LoadSource::CompiledPath(path.to_path_buf());
+        let (model, active_platform) = load_with_fallback(opts, |platform| {
+            with_pool(|| {
+                let url = path_to_file_url(path, true)?;
+                let config = build_model_configuration(opts, platform)?;
+                load_model_from_url(&url, &config, opts.load_timeout, source_info.clone())
+            })
+        })?;
+        let description = describe_model(&model);
+        Ok(Self::finish(
+            model,
+            Some(path.to_path_buf()),
+            None,
+            description,
+            active_platform,
+            opts,
+            ModelSource::CompiledPath(path.to_path_buf()),
+            load_started.elapsed(),
+            None,
+        ))
     }
 
-    pub(crate) fn idle_for_eviction(
-        &self,
-        inserted_at: std::time::Instant,
-    ) -> Option<std::time::Duration> {
-        self.0.metrics.idle_for_eviction(inserted_at)
-    }
-    /// Compile an .mlmodel or .mlpackage into a temporary owned artifact.
-    pub fn compile(path: impl AsRef<Path>) -> Result<CompiledModel> {
-        let url = file_url(path.as_ref())?;
-        // SAFETY: url is a live file URL. This synchronous API is supported on the baseline OS.
-        #[allow(deprecated)]
-        let compiled = unsafe { MLModel::compileModelAtURL_error(&url) }
-            .map_err(|e| Error::native("compile model", &e))?;
-        let source = PathBuf::from(std::ffi::OsString::from_vec(
-            unsafe { CStr::from_ptr(compiled.fileSystemRepresentation().as_ptr()) }
-                .to_bytes()
-                .to_vec(),
-        ));
-        let directory = tempfile::tempdir().map_err(|e| Error::io("create model directory", e))?;
-        let target = directory.path().join("model.mlmodelc");
-        std::fs::rename(&source, &target).map_err(|e| Error::io("retain compiled model", e))?;
-        Ok(CompiledModel {
-            _directory: std::sync::Arc::new(directory),
-            path: target,
-        })
-    }
-    /// Load a compiled .mlmodelc, including one encrypted using Apple's workflow.
-    /// The caller must keep the compiled directory available for the model's
-    /// lifetime. For a temporary `CompiledModel`, use `CompiledModel::load`.
-    pub fn load(path: impl AsRef<Path>, options: ModelOptions) -> Result<Self> {
-        let load_started = std::time::Instant::now();
-        let configuration = model_configuration(&options)?;
-        let url = file_url(path.as_ref())?;
-        // SAFETY: the URL and configuration are live and supported on macOS 12.3.
-        let native =
-            unsafe { MLModel::modelWithContentsOfURL_configuration_error(&url, &configuration) }
-                .map_err(|e| Error::native("load model", &e))?;
-        Ok(Self(Rc::new(ModelInner {
-            native,
-            metrics: MetricsHandle::with_load_duration(load_started.elapsed()),
-            source: ModelSource::File {
-                url,
-                artifact: None,
-            },
-            options,
-            state_family: Rc::new(()),
-        })))
+    /// Loads a caller-owned `.mlmodelc` from an explicit `file://` URL.
+    pub fn load_compiled_url(url_str: &str, opts: &ModelOptions) -> Result<Self, CoreMLError> {
+        let load_started = Instant::now();
+        let ns_url = compiled_url(url_str)?;
+        let path_buf = crate::sys::url::url_to_pathbuf(&ns_url);
+        let source_info = LoadSource::CompiledPath(path_buf.clone());
+        let (model, active_platform) = load_with_fallback(opts, |platform| {
+            with_pool(|| {
+                let config = build_model_configuration(opts, platform)?;
+                load_model_from_url(&ns_url, &config, opts.load_timeout, source_info.clone())
+            })
+        })?;
+        let description = describe_model(&model);
+        Ok(Self::finish(
+            model,
+            path_buf.is_dir().then_some(path_buf),
+            None,
+            description,
+            active_platform,
+            opts,
+            ModelSource::CompiledUrl(url_str.to_string()),
+            load_started.elapsed(),
+            None,
+        ))
     }
 
-    /// Load an in-memory `.mlmodel` specification without staging it to a file.
-    /// Requires macOS 13 or later. Core ML manages its own internal caches.
-    /// The owned bytes remain alive for the lifetime of the model.
-    pub async fn load_from_memory(specification: Vec<u8>, options: ModelOptions) -> Result<Self> {
-        Self::load_memory(specification, None, options).await
-    }
-
-    /// Load an ML Program specification and its external weight blobs from memory.
-    /// Requires macOS 15 or later. Keys are the blob paths relative to the model,
-    /// for example `weights/weight.bin`, and every referenced blob is required.
-    pub async fn load_from_memory_with_blobs<I, S>(
-        specification: Vec<u8>,
-        blobs: I,
-        options: ModelOptions,
-    ) -> Result<Self>
-    where
-        I: IntoIterator<Item = (S, Vec<u8>)>,
-        S: Into<String>,
-    {
-        if macos_version() < (15, 0, 0) {
-            return Err(Error::Unsupported(
-                "in-memory model blob mappings require macOS 15",
-            ));
-        }
-        let blobs = blobs
-            .into_iter()
-            .map(|(key, data)| (key.into(), data))
-            .collect();
-        Self::load_memory(specification, Some(blobs), options).await
-    }
-
-    async fn load_memory(
-        specification: Vec<u8>,
-        blobs: Option<Vec<(String, Vec<u8>)>>,
-        options: ModelOptions,
-    ) -> Result<Self> {
-        if macos_version() < (13, 0, 0) {
-            return Err(Error::Unsupported(
-                "in-memory model assets require macOS 13",
-            ));
-        }
-        let load_started = std::time::Instant::now();
-        let configuration = model_configuration(&options)?;
-        let buffers = crate::memory::asset(specification, blobs)?;
-        let native = crate::memory::load(buffers.clone(), &configuration).await?;
-        Ok(Self(Rc::new(ModelInner {
-            native,
-            metrics: MetricsHandle::with_load_duration(load_started.elapsed()),
-            source: ModelSource::Memory(buffers),
-            options,
-            state_family: Rc::new(()),
-        })))
-    }
-
-    /// Load another named function from the same asset and permit it to use
-    /// this model's `State`. Core ML must report identical state names, shapes
-    /// and data types for both functions. Requires macOS 15 or later.
+    /// Compiles and loads a `.mlmodel` or `.mlpackage` from disk, consulting
+    /// `opts.cache` when configured.
     ///
-    /// Each function has independent request metrics. Calls using the same
-    /// state must still be serialized; `&mut State` enforces this in safe Rust.
-    /// Loading a file-backed function performs a synchronous Core ML load.
-    pub async fn load_function_sharing_state(&self, name: &str) -> Result<Self> {
-        if macos_version() < (15, 0, 0) {
-            return Err(Error::Unsupported("named model functions require macOS 15"));
+    /// When `opts.cache` is `None`, the temporary compiled `.mlmodelc` is
+    /// deleted when the last handle using it is dropped.
+    pub fn load_path(path: impl AsRef<Path>, opts: &ModelOptions) -> Result<Self, CoreMLError> {
+        let load_started = Instant::now();
+        let path = path.as_ref();
+        if path.extension().and_then(|e| e.to_str()) == Some("mlmodelc") {
+            return Self::load_compiled(path, opts);
         }
-        let started = std::time::Instant::now();
-        let mut options = self.0.options.clone();
-        options.function_name = Some(name.to_owned());
-        let configuration = model_configuration(&options)?;
-        let native = match &self.0.source {
-            ModelSource::File { url, .. } => {
-                // SAFETY: the retained URL and configuration are valid for this call.
-                unsafe { MLModel::modelWithContentsOfURL_configuration_error(url, &configuration) }
-                    .map_err(|error| Error::native("load model function", &error))?
-            }
-            ModelSource::Memory(buffers) => {
-                crate::memory::load(buffers.clone(), &configuration).await?
-            }
-        };
-        let expected = state_schema(&self.0.native)?;
-        if expected.is_empty() || expected != state_schema(&native)? {
-            return Err(Error::ModelLoad(
-                "model functions do not have matching state schemas",
-            ));
-        }
-        Ok(Self(Rc::new(ModelInner {
-            native,
-            metrics: MetricsHandle::with_load_duration(started.elapsed()),
-            source: self.0.source.clone(),
-            options,
-            state_family: self.0.state_family.clone(),
-        })))
-    }
-    pub fn description(&self) -> ModelDescription {
-        // SAFETY: the description is retained for the duration of conversion.
-        unsafe {
-            let d = self.0.native.modelDescription();
-            ModelDescription {
-                inputs: feature_descriptions(&d.inputDescriptionsByName()),
-                outputs: feature_descriptions(&d.outputDescriptionsByName()),
-            }
-        }
-    }
-    /// Load an owned snapshot of the compute plan for this model's compiled
-    /// artifact and configuration. Requires macOS 14.4 or later.
-    ///
-    /// The returned device placement and operation costs are Core ML estimates,
-    /// not measurements of live utilization. Dropping this future does not
-    /// cancel Core ML's underlying plan load.
-    pub async fn compute_plan(&self) -> Result<crate::ComputePlan> {
-        if macos_version() < (14, 4, 0) {
-            return Err(Error::Unsupported("compute plans require macOS 14.4"));
-        }
-        // SAFETY: the retained model remains alive, and this selector is available
-        // on the supported baseline. Core ML returns its load-time configuration.
-        let configuration = unsafe { self.0.native.configuration() };
-        let source = match &self.0.source {
-            ModelSource::File { url, artifact } => crate::compute_plan::PlanSource::File {
-                url,
-                artifact: artifact.clone(),
-            },
-            ModelSource::Memory(buffers) => crate::compute_plan::PlanSource::Memory {
-                asset: &buffers.asset,
-                buffers: buffers.clone(),
-            },
-        };
-        crate::compute_plan::load(source, &configuration).await
+        let (compiled_path, owns_compiled_dir) = resolve_or_compile_path(path, opts)?;
+        let owned_dir = owns_compiled_dir.then(|| Arc::new(OwnedCompiledDir(compiled_path.clone())));
+        let source_info = LoadSource::ModelPath(path.to_path_buf());
+        let (model, active_platform) = load_with_fallback(opts, |platform| {
+            with_pool(|| {
+                let url = path_to_file_url(&compiled_path, true)?;
+                let config = build_model_configuration(opts, platform)?;
+                load_model_from_url(&url, &config, opts.load_timeout, source_info.clone())
+            })
+        })?;
+        let description = describe_model(&model);
+        Ok(Self::finish(
+            model,
+            Some(compiled_path.clone()),
+            owned_dir,
+            description,
+            active_platform,
+            opts,
+            ModelSource::CompiledPath(compiled_path),
+            load_started.elapsed(),
+            None,
+        ))
     }
 
+    /// Loads a model from in-memory `.mlmodel` specification bytes (macOS 13+).
+    pub fn load_bytes(bytes: Vec<u8>, opts: &ModelOptions) -> Result<Self, CoreMLError> {
+        let load_started = Instant::now();
+        let source_info = LoadSource::Buffer { len: bytes.len() };
+        let bundle = with_pool(|| asset_from_spec_bytes(bytes))?;
+        let (model, active_platform) = load_with_fallback(opts, |platform| {
+            with_pool(|| {
+                let config = build_model_configuration(opts, platform)?;
+                load_model_from_asset(&bundle, &config, opts.load_timeout, source_info.clone())
+            })
+        })?;
+        let description = describe_model(&model);
+        Ok(Self::finish(
+            model,
+            None,
+            None,
+            description,
+            active_platform,
+            opts,
+            ModelSource::Asset {
+                bundle,
+                source_info,
+            },
+            load_started.elapsed(),
+            None,
+        ))
+    }
+
+    /// Loads an in-memory `.mlpackage` (macOS 15+).
+    pub fn load_package(
+        spec: Vec<u8>,
+        blobs: Vec<(String, Vec<u8>)>,
+        opts: &ModelOptions,
+    ) -> Result<Self, CoreMLError> {
+        let load_started = Instant::now();
+        let source_info = LoadSource::Package {
+            spec_len: spec.len(),
+            blob_count: blobs.len(),
+        };
+        let bundle = with_pool(|| asset_from_package(spec, blobs))?;
+        let (model, active_platform) = load_with_fallback(opts, |platform| {
+            with_pool(|| {
+                let config = build_model_configuration(opts, platform)?;
+                load_model_from_asset(&bundle, &config, opts.load_timeout, source_info.clone())
+            })
+        })?;
+        let description = describe_model(&model);
+        Ok(Self::finish(
+            model,
+            None,
+            None,
+            description,
+            active_platform,
+            opts,
+            ModelSource::Asset {
+                bundle,
+                source_info,
+            },
+            load_started.elapsed(),
+            None,
+        ))
+    }
+
+    /// Reads a `.mlpackage` directory into memory and loads it (macOS 15+).
+    pub fn load_package_dir(
+        package: impl AsRef<Path>,
+        opts: &ModelOptions,
+    ) -> Result<Self, CoreMLError> {
+        let (spec, blobs) = read_package_dir(package.as_ref())?;
+        Self::load_package(spec, blobs, opts)
+    }
+
+    /// Loads another named function from the same model asset and permits it to
+    /// share this model's [`ModelState`] (macOS 15+).
+    ///
+    /// Core ML must report non-empty, identical state names, shapes, and data
+    /// types for both functions. Each function gets independent request metrics.
+    pub fn load_function_sharing_state(&self, name: &str) -> Result<Self, CoreMLError> {
+        if !crate::sys::availability::macos_15() {
+            return Err(CoreMLError::UnsupportedOs {
+                api: "CoreMLModel::load_function_sharing_state",
+                required: "15.0",
+            });
+        }
+        let started = Instant::now();
+        let (_, current_model, _, _) = self.current_active();
+        let mut opts = self.0.model_opts.clone();
+        opts.function_name = Some(name.to_owned());
+        let active_platform = self.active_compute_units();
+        let new_model = load_model_for_source(&self.0.source, &opts, active_platform)?;
+
+        let expected = state_schema(&current_model)?;
+        if expected.is_empty() || expected != state_schema(&new_model)? {
+            return Err(CoreMLError::UnsupportedFeature(
+                "model functions do not have matching state schemas".into(),
+            ));
+        }
+
+        let description = describe_model(&new_model);
+        Ok(Self::finish(
+            new_model,
+            self.0.compiled_path.clone(),
+            self.0.owned_compiled_dir.clone(),
+            description,
+            active_platform,
+            &opts,
+            self.0.source.clone(),
+            started.elapsed(),
+            Some((
+                Arc::clone(&self.0.state_family),
+                Arc::clone(&self.0.live_states),
+            )),
+        ))
+    }
+
+    /// Compiles a `.mlmodel` or `.mlpackage` to an unencrypted `.mlmodelc` at
+    /// `dest`.
+    pub fn compile_to(package: impl AsRef<Path>, dest: impl AsRef<Path>) -> Result<(), CoreMLError> {
+        compile_and_persist(package.as_ref(), dest.as_ref(), None).map_err(CoreMLError::Native)
+    }
+
+    /// Lists function names exposed by a compiled `.mlmodelc` asset (macOS 15+).
+    pub fn inspect_asset(compiled_path: impl AsRef<Path>) -> Result<Vec<String>, CoreMLError> {
+        inspect_asset_functions(compiled_path.as_ref(), Some(Duration::from_secs(10)))
+    }
+
+    pub fn description(&self) -> &ModelDescription {
+        &self.0.description
+    }
+
+    pub fn active_compute_units(&self) -> ComputePlatform {
+        self.0.active.read().unwrap_or_else(|e| e.into_inner()).platform
+    }
+
+    pub fn compiled_path(&self) -> Option<&Path> {
+        self.0.compiled_path.as_deref()
+    }
+
+    /// Snapshot of request counts, elapsed time, load duration, and recent
+    /// latency percentiles for this model instance.
     pub fn metrics(&self) -> ModelMetrics {
         self.0.metrics.snapshot()
     }
-    /// Obtain a Send + Sync handle for observing this model from another thread.
+
+    /// Thread-safe handle for observing this model's metrics while predictions
+    /// are in progress.
     pub fn metrics_handle(&self) -> MetricsHandle {
         self.0.metrics.clone()
     }
-    pub fn predict(&self, inputs: &Inputs) -> Result<Outputs> {
-        let mut measurement = self.0.metrics.start(0);
-        let provider = inputs.provider()?;
-        let result = self.predict_provider(&provider, None)?;
-        measurement.success();
-        Ok(result)
+
+    pub(crate) fn is_exclusively_owned(&self) -> bool {
+        Arc::strong_count(&self.0) == 1 && self.0.live_states.load(Ordering::Acquire) == 0
     }
-    /// Predict with caller-proposed output backing storage.
-    pub fn predict_with_options(
-        &self,
-        inputs: &Inputs,
-        options: &PredictionOptions,
-    ) -> Result<Outputs> {
-        let mut measurement = self.0.metrics.start(0);
-        let provider = inputs.provider()?;
-        let result = self.predict_provider(&provider, Some(options))?;
-        measurement.success();
-        Ok(result)
+
+    pub(crate) fn idle_for_eviction(&self, inserted_at: Instant) -> Option<Duration> {
+        self.0.metrics.idle_for_eviction(inserted_at)
     }
-    /// Predict using an already prepared native feature provider.
-    pub fn predict_prepared(
-        &self,
-        inputs: &PreparedInputs,
-        options: Option<&PredictionOptions>,
-    ) -> Result<Outputs> {
-        let mut measurement = self.0.metrics.start(0);
-        let result = self.predict_provider(&inputs.0, options)?;
-        measurement.success();
-        Ok(result)
-    }
-    fn predict_provider(
-        &self,
-        provider: &objc2_core_ml::MLDictionaryFeatureProvider,
-        options: Option<&PredictionOptions>,
-    ) -> Result<Outputs> {
-        // SAFETY: the provider and model remain live for this synchronous call.
-        let output = unsafe {
-            let provider = ProtocolObject::from_ref(provider);
-            if let Some(options) = options {
-                let options = options.native();
-                self.0
-                    .native
-                    .predictionFromFeatures_options_error(provider, &options)
-            } else {
-                self.0.native.predictionFromFeatures_error(provider)
+
+    /// Returns function names exposed by this model's compiled `.mlmodelc`
+    /// bundle (macOS 15+), querying `MLModelAsset` lazily on first call and
+    /// caching the result in a `OnceLock` so model load never opens a second
+    /// `MLModelAsset`. Honors `opts.load_timeout` (defaulting to 5s if unset).
+    pub fn function_names(&self) -> &[String] {
+        self.0.function_names_cache.get_or_init(|| {
+            if !crate::sys::availability::macos_15() {
+                return Vec::new();
             }
-        }
-        .map_err(|e| Error::native("predict", &e))?;
-        Outputs::from_provider(&output)
-    }
-    pub fn predict_batch(&self, inputs: &[Inputs]) -> Result<Vec<Outputs>> {
-        let mut measurement = self.0.metrics.start(inputs.len() as u64);
-        let providers: Vec<_> = inputs.iter().map(Inputs::provider).collect::<Result<_>>()?;
-        let refs: Vec<&ProtocolObject<dyn MLFeatureProvider>> = providers
-            .iter()
-            .map(|p| ProtocolObject::from_ref(&**p))
-            .collect();
-        let array = NSArray::from_slice(&refs);
-        // SAFETY: batch and providers remain retained until the synchronous call returns.
-        let outputs = unsafe {
-            let batch = MLArrayBatchProvider::initWithFeatureProviderArray(
-                MLArrayBatchProvider::alloc(),
-                &array,
-            );
-            self.0
-                .native
-                .predictionsFromBatch_error(ProtocolObject::from_ref(&*batch))
-        }
-        .map_err(|e| Error::native("batch prediction", &e))?;
-        let mut result = Vec::new();
-        // SAFETY: returned provider defines indices from zero up to count.
-        unsafe {
-            for i in 0..outputs.count() {
-                result.push(Outputs::from_provider(&outputs.featuresAtIndex(i))?);
-            }
-        }
-        measurement.success();
-        Ok(result)
-    }
-    pub fn new_state(&self) -> Result<State> {
-        if macos_version() < (15, 0, 0) {
-            return Err(Error::Unsupported("stateful prediction requires macOS 15"));
-        }
-        // Core ML can throw for legacy models even though newer models may have empty state.
-        // Check the model description first, before invoking the state factory.
-        if unsafe {
-            self.0
-                .native
-                .modelDescription()
-                .stateDescriptionsByName()
-                .is_empty()
-        } {
-            return Err(Error::Unsupported("model does not declare state"));
-        }
-        // SAFETY: availability was checked and the model remains owned by State.
-        Ok(State {
-            native: unsafe { self.0.native.newState() },
-            model: self.0.clone(),
+            let Some(path) = self.0.compiled_path.as_deref() else {
+                return Vec::new();
+            };
+            let timeout = self.0.load_timeout.unwrap_or_else(|| Duration::from_secs(5));
+            inspect_asset_functions(path, Some(timeout)).unwrap_or_default()
         })
     }
-    pub fn predict_with_state(&self, inputs: &Inputs, state: &mut State) -> Result<Outputs> {
-        let mut measurement = self.0.metrics.start(0);
-        if !Rc::ptr_eq(&self.0.state_family, &state.model.state_family) {
-            return Err(Error::WrongModelState);
+
+    /// Runs synchronous inference (or async bounded by `opts.timeout` when set).
+    pub fn predict(
+        &self,
+        inputs: &FeatureMap,
+        opts: &PredictOptions,
+    ) -> Result<FeatureMap, CoreMLError> {
+        if let Some(timeout) = opts.timeout {
+            return self.predict_with_timeout(inputs, timeout, opts);
         }
-        let provider = inputs.provider()?;
-        let output = self.predict_state_provider(&provider, state)?;
-        measurement.success();
-        Ok(output)
+        let mut measurement = self.0.metrics.start(0);
+        let (mut platform, mut model, mut model_id, mut output_meta) = self.current_active();
+        loop {
+            match predict_sync(&model, model_id, &output_meta, inputs, None, None, opts) {
+                Ok(out) => {
+                    measurement.success();
+                    return Ok(out);
+                }
+                Err(err) if should_retry_predict_on_fallback(&err) => {
+                    match self.try_advance_fallback(platform) {
+                        Some((next_platform, next_model, next_id, next_meta)) => {
+                            platform = next_platform;
+                            model = next_model;
+                            model_id = next_id;
+                            output_meta = next_meta;
+                        }
+                        None => return Err(err),
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 
-    /// Stateful prediction using a previously prepared feature provider.
-    pub fn predict_prepared_with_state(
+    /// Runs synchronous inference writing directly into caller-owned
+    /// `OutputBuffers` when output shapes are statically fixed, returning
+    /// owned `MLArray`s. Prefer [`Self::predict_into_buffers`] to avoid the
+    /// final copy into `FeatureMap`.
+    pub fn predict_with_buffers(
         &self,
-        inputs: &PreparedInputs,
-        state: &mut State,
-    ) -> Result<Outputs> {
-        let mut measurement = self.0.metrics.start(0);
-        if !Rc::ptr_eq(&self.0.state_family, &state.model.state_family) {
-            return Err(Error::WrongModelState);
+        inputs: &FeatureMap,
+        buffers: &mut OutputBuffers,
+        opts: &PredictOptions,
+    ) -> Result<FeatureMap, CoreMLError> {
+        if opts.timeout.is_some() {
+            return Err(CoreMLError::UnsupportedFeature(
+                "predict_with_buffers cannot combine caller-borrowed OutputBuffers with opts.timeout; use predict() or predict_with_timeout()".into(),
+            ));
         }
-        let output = self.predict_state_provider(&inputs.0, state)?;
-        measurement.success();
-        Ok(output)
+        let mut measurement = self.0.metrics.start(0);
+        let (mut platform, mut model, mut model_id, mut output_meta) = self.current_active();
+        loop {
+            match predict_sync(
+                &model,
+                model_id,
+                &output_meta,
+                inputs,
+                Some(buffers),
+                None,
+                opts,
+            ) {
+                Ok(out) => {
+                    measurement.success();
+                    return Ok(out);
+                }
+                Err(err) if should_retry_predict_on_fallback(&err) => {
+                    match self.try_advance_fallback(platform) {
+                        Some((next_platform, next_model, next_id, next_meta)) => {
+                            platform = next_platform;
+                            model = next_model;
+                            model_id = next_id;
+                            output_meta = next_meta;
+                        }
+                        None => return Err(err),
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 
-    fn predict_state_provider(
+    /// Runs synchronous inference writing directly into caller-owned
+    /// [`OutputBuffers`] with **zero** copy-out when Core ML honors
+    /// `outputBackings`.
+    pub fn predict_into_buffers(
         &self,
-        provider: &objc2_core_ml::MLDictionaryFeatureProvider,
-        state: &mut State,
-    ) -> Result<Outputs> {
-        // SAFETY: the state belongs to this model's verified function family,
-        // and its mutable borrow prevents overlapping safe predictions.
-        let output = unsafe {
-            self.0.native.predictionFromFeatures_usingState_error(
-                ProtocolObject::from_ref(provider),
-                &state.native,
-            )
+        inputs: &FeatureMap,
+        buffers: &mut OutputBuffers,
+        opts: &PredictOptions,
+    ) -> Result<BackedPredictOutput, CoreMLError> {
+        if opts.timeout.is_some() {
+            return Err(CoreMLError::UnsupportedFeature(
+                "predict_into_buffers cannot combine caller-borrowed OutputBuffers with opts.timeout; use predict() or predict_with_timeout()".into(),
+            ));
         }
-        .map_err(|e| Error::native("stateful prediction", &e))?;
-        Outputs::from_provider(&output)
+        let mut measurement = self.0.metrics.start(0);
+        let (mut platform, mut model, mut model_id, mut output_meta) = self.current_active();
+        loop {
+            match predict_into_buffers_sync(&model, model_id, &output_meta, inputs, buffers, opts) {
+                Ok(out) => {
+                    measurement.success();
+                    return Ok(out);
+                }
+                Err(err) if should_retry_predict_on_fallback(&err) => {
+                    match self.try_advance_fallback(platform) {
+                        Some((next_platform, next_model, next_id, next_meta)) => {
+                            platform = next_platform;
+                            model = next_model;
+                            model_id = next_id;
+                            output_meta = next_meta;
+                        }
+                        None => return Err(err),
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
-    /// Access the native model for APIs not wrapped by the crate.
+
+    /// Runs an async prediction bounded by `timeout` (macOS 14+).
     ///
-    /// # Safety
-    /// The caller must honor Core ML's synchronization rules and preserve state ownership.
-    pub unsafe fn as_native(&self) -> &MLModel {
-        &self.0.native
+    /// Note: Core ML cannot forcibly abort an already-running prediction; on
+    /// timeout this returns `Err(CoreMLError::Timeout(_))` while keeping input
+    /// buffers alive in the completion handler so no use-after-free occurs.
+    pub fn predict_with_timeout(
+        &self,
+        inputs: &FeatureMap,
+        timeout: Duration,
+        _opts: &PredictOptions,
+    ) -> Result<FeatureMap, CoreMLError> {
+        let mut measurement = self.0.metrics.start(0);
+        let (_, model, _, _) = self.current_active();
+        let out = sys_predict_with_timeout(&model, inputs, timeout)?;
+        measurement.success();
+        Ok(out)
+    }
+
+    /// Consumes `inputs` and runs an async prediction bounded by `timeout`
+    /// (macOS 14+), moving standard-layout tensor buffers without cloning.
+    pub fn predict_with_timeout_owned(
+        &self,
+        inputs: FeatureMap,
+        timeout: Duration,
+        _opts: &PredictOptions,
+    ) -> Result<FeatureMap, CoreMLError> {
+        let mut measurement = self.0.metrics.start(0);
+        let (_, model, _, _) = self.current_active();
+        let out = sys_predict_with_timeout_owned(&model, inputs, timeout)?;
+        measurement.success();
+        Ok(out)
+    }
+
+    pub fn predict_batch(
+        &self,
+        items: &[FeatureMap],
+        opts: &PredictOptions,
+    ) -> Result<Vec<FeatureMap>, CoreMLError> {
+        let mut measurement = self.0.metrics.start(items.len() as u64);
+        let (mut platform, mut model, mut model_id, mut output_meta) = self.current_active();
+        loop {
+            match run_batch_with_policy(
+                &model,
+                model_id,
+                &output_meta,
+                &self.0.description,
+                items,
+                opts,
+            ) {
+                Ok(out) => {
+                    measurement.success();
+                    return Ok(out);
+                }
+                Err(err) if should_retry_predict_on_fallback(&err) => {
+                    match self.try_advance_fallback(platform) {
+                        Some((next_platform, next_model, next_id, next_meta)) => {
+                            platform = next_platform;
+                            model = next_model;
+                            model_id = next_id;
+                            output_meta = next_meta;
+                        }
+                        None => return Err(err),
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// Executes a batch supplied lazily through a custom [`BatchDataSource`].
+    pub fn predict_batch_source(
+        &self,
+        source: Box<dyn BatchDataSource>,
+    ) -> Result<Vec<FeatureMap>, CoreMLError> {
+        let mut measurement = self.0.metrics.start(source.len() as u64);
+        let (_, model, _, _) = self.current_active();
+        let out = predict_batch_native(&model, source)?;
+        measurement.success();
+        Ok(out)
+    }
+
+    pub fn predict_batch_partial(
+        &self,
+        items: &[FeatureMap],
+        opts: &PredictOptions,
+    ) -> Vec<Result<FeatureMap, CoreMLError>> {
+        let mut measurement = self.0.metrics.start(items.len() as u64);
+        let (_, model, model_id, output_meta) = self.current_active();
+        let results = run_batch_partial(
+            &model,
+            model_id,
+            &output_meta,
+            &self.0.description,
+            items,
+            opts,
+        );
+        if results.iter().all(Result::is_ok) {
+            measurement.success();
+        }
+        results
+    }
+
+    /// Allocates a new mutable state buffer for stateful models (macOS 15+).
+    pub fn new_state(&self) -> Result<ModelState, CoreMLError> {
+        let (_, model, _, _) = self.current_active();
+        let inner = sys_new_state(&model)?;
+        self.0.live_states.fetch_add(1, Ordering::AcqRel);
+        Ok(ModelState {
+            inner,
+            state_family: Arc::clone(&self.0.state_family),
+            live_states: Arc::clone(&self.0.live_states),
+            _not_sync: PhantomData,
+        })
+    }
+
+    /// Runs a stateful prediction, updating `state` exclusively (macOS 15+).
+    ///
+    /// Returns [`CoreMLError::WrongModelState`] if `state` was created by a
+    /// different model or an unrelated function.
+    pub fn predict_stateful(
+        &self,
+        inputs: &FeatureMap,
+        state: &mut ModelState,
+        opts: &PredictOptions,
+    ) -> Result<FeatureMap, CoreMLError> {
+        let mut measurement = self.0.metrics.start(0);
+        if !Arc::ptr_eq(&self.0.state_family, &state.state_family) {
+            return Err(CoreMLError::WrongModelState);
+        }
+        let (_, model, model_id, output_meta) = self.current_active();
+        let out = predict_sync(
+            &model,
+            model_id,
+            &output_meta,
+            inputs,
+            None,
+            Some(&state.inner),
+            opts,
+        )?;
+        measurement.success();
+        Ok(out)
+    }
+
+    /// Loads `MLModelStructure` for this model's compiled bundle (macOS 14.4+).
+    pub fn model_structure(&self) -> Result<ModelStructureSummary, CoreMLError> {
+        let path = self.0.compiled_path.as_deref().ok_or_else(|| {
+            CoreMLError::UnsupportedFeature(
+                "model_structure requires a compiled .mlmodelc path".into(),
+            )
+        })?;
+        load_model_structure(path, Some(Duration::from_secs(10))).map_err(CoreMLError::Native)
+    }
+
+    /// Loads `MLComputePlan` summary for this model's compiled bundle (macOS 14.4+).
+    pub fn compute_plan(&self, opts: &ModelOptions) -> Result<ComputePlanSummary, CoreMLError> {
+        let path = self.0.compiled_path.as_deref().ok_or_else(|| {
+            CoreMLError::UnsupportedFeature(
+                "compute_plan requires a compiled .mlmodelc path".into(),
+            )
+        })?;
+        let config = build_model_configuration(opts, self.active_compute_units())?;
+        load_compute_plan(path, &config, Some(Duration::from_secs(10))).map_err(CoreMLError::Native)
+    }
+
+    /// Loads a full nested [`ComputePlan`] including supported devices, nested
+    /// program blocks, pipeline submodels, and relative estimated costs
+    /// (macOS 14.4+). Works for both compiled `.mlmodelc` bundles and in-memory
+    /// model assets.
+    pub fn compute_plan_detailed(&self, opts: &ModelOptions) -> Result<ComputePlan, CoreMLError> {
+        let config = build_model_configuration(opts, self.active_compute_units())?;
+        let asset = match &self.0.source {
+            ModelSource::Asset { bundle, .. } => Some(bundle),
+            _ => None,
+        };
+        load_compute_plan_detailed(
+            self.0.compiled_path.as_deref(),
+            asset,
+            &config,
+            Some(Duration::from_secs(10)),
+        )
+        .map_err(CoreMLError::Native)
+    }
+
+    /// Returns all compute devices reported by Core ML (macOS 14+).
+    pub fn all_compute_devices() -> Result<Vec<ComputeDeviceInfo>, CoreMLError> {
+        sys_all_compute_devices().map_err(CoreMLError::UnsupportedFeature)
+    }
+
+    /// Returns compute devices available to `MLModel` instances (macOS 14+).
+    pub fn available_compute_devices() -> Result<Vec<ComputeDeviceInfo>, CoreMLError> {
+        sys_available_compute_devices().map_err(CoreMLError::UnsupportedFeature)
+    }
+
+    pub fn fallback_order(&self) -> &[ComputePlatform] {
+        &self.0.fallback_order
+    }
+
+    pub fn retries_on_predict(&self) -> bool {
+        self.0.retry_on_predict
+    }
+
+    fn current_active(&self) -> (ComputePlatform, Retained<MLModel>, u64, Arc<OutputMeta>) {
+        let guard = self.0.active.read().unwrap_or_else(|e| e.into_inner());
+        (
+            guard.platform,
+            guard.model.clone(),
+            guard.id,
+            Arc::clone(&guard.output_meta),
+        )
+    }
+
+    fn try_advance_fallback(
+        &self,
+        failed_platform: ComputePlatform,
+    ) -> Option<(ComputePlatform, Retained<MLModel>, u64, Arc<OutputMeta>)> {
+        if !self.0.retry_on_predict || self.0.fallback_order.is_empty() {
+            return None;
+        }
+        let failed_pos = self
+            .0
+            .fallback_order
+            .iter()
+            .position(|&p| p == failed_platform)?;
+
+        // Serialize reloads via `reload_lock` instead of holding `active.write()`
+        // so healthy threads keep predicting concurrently during a rare reload.
+        let _reload_guard = self.0.reload_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let current_platform = {
+            let guard = self.0.active.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(current_pos) = self
+                .0
+                .fallback_order
+                .iter()
+                .position(|&p| p == guard.platform)
+            {
+                if current_pos > failed_pos {
+                    return Some((
+                        guard.platform,
+                        guard.model.clone(),
+                        guard.id,
+                        Arc::clone(&guard.output_meta),
+                    ));
+                }
+            }
+            guard.platform
+        };
+        let candidates = remaining_fallback_platforms(&self.0.fallback_order, current_platform);
+        for candidate in candidates {
+            match load_model_for_source(&self.0.source, &self.0.model_opts, candidate) {
+                Ok(new_model) => {
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!(
+                        from = ?current_platform,
+                        to = ?candidate,
+                        "Core ML prediction failed with generic error; downgraded compute platform"
+                    );
+                    let id = next_model_id();
+                    let output_meta = Arc::new(build_output_meta(&new_model, &self.0.description));
+                    let mut guard = self.0.active.write().unwrap_or_else(|e| e.into_inner());
+                    guard.id = id;
+                    guard.platform = candidate;
+                    guard.model = new_model.clone();
+                    guard.output_meta = Arc::clone(&output_meta);
+                    return Some((candidate, new_model, id, output_meta));
+                }
+                Err(_reload_err) => {
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!(
+                        platform = ?candidate,
+                        error = %_reload_err,
+                        "Core ML fallback reload failed; trying next compute platform"
+                    );
+                }
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
+        model: Retained<MLModel>,
+        compiled_path: Option<PathBuf>,
+        owned_compiled_dir: Option<Arc<OwnedCompiledDir>>,
+        description: ModelDescription,
+        active_platform: ComputePlatform,
+        opts: &ModelOptions,
+        source: ModelSource,
+        load_duration: Duration,
+        shared_state: Option<(Arc<()>, Arc<AtomicUsize>)>,
+    ) -> Self {
+        let (fallback_order, retry_on_predict) = match &opts.fallback_policy {
+            FallbackPolicy::None => (Vec::new(), false),
+            FallbackPolicy::Ordered {
+                order,
+                retry_on_predict,
+            } => (order.clone(), *retry_on_predict),
+        };
+        let (state_family, live_states) =
+            shared_state.unwrap_or_else(|| (Arc::new(()), Arc::new(AtomicUsize::new(0))));
+        let id = next_model_id();
+        let output_meta = Arc::new(build_output_meta(&model, &description));
+        Self(Arc::new(CoreMLModelInner {
+            active: RwLock::new(ActiveModel {
+                id,
+                platform: active_platform,
+                model,
+                output_meta,
+            }),
+            reload_lock: Mutex::new(()),
+            metrics: MetricsHandle::with_load_duration(load_duration),
+            state_family,
+            live_states,
+            compiled_path,
+            owned_compiled_dir,
+            load_timeout: opts.load_timeout,
+            function_names_cache: OnceLock::new(),
+            description,
+            fallback_order,
+            retry_on_predict,
+            source,
+            model_opts: opts.clone(),
+        }))
+    }
+}
+
+/// Returns `true` only for `com.apple.CoreML` `MLModelErrorCode::Generic`
+/// failures, never for caller input, shape, I/O, decryption, cancellation, or
+/// timeout errors.
+pub(crate) fn should_retry_predict_on_fallback(err: &CoreMLError) -> bool {
+    matches!(
+        err,
+        CoreMLError::Native(native)
+            if native.domain == "com.apple.CoreML"
+                && native.ml_code == Some(MLModelErrorCode::Generic)
+    )
+}
+
+fn remaining_fallback_platforms(
+    order: &[ComputePlatform],
+    current: ComputePlatform,
+) -> Vec<ComputePlatform> {
+    let Some(pos) = order.iter().position(|&p| p == current) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for &candidate in &order[pos + 1..] {
+        if !order[..=pos].contains(&candidate) && !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+fn load_model_for_source(
+    source: &ModelSource,
+    opts: &ModelOptions,
+    platform: ComputePlatform,
+) -> Result<Retained<MLModel>, CoreMLError> {
+    with_pool(|| {
+        let config = build_model_configuration(opts, platform)?;
+        match source {
+            ModelSource::CompiledPath(path) => {
+                let url = path_to_file_url(path, true)?;
+                load_model_from_url(
+                    &url,
+                    &config,
+                    opts.load_timeout,
+                    LoadSource::CompiledPath(path.clone()),
+                )
+            }
+            ModelSource::CompiledUrl(url_str) => {
+                let ns_url = compiled_url(url_str)?;
+                let source_info = LoadSource::CompiledPath(crate::sys::url::url_to_pathbuf(&ns_url));
+                load_model_from_url(&ns_url, &config, opts.load_timeout, source_info)
+            }
+            ModelSource::Asset {
+                bundle,
+                source_info,
+            } => load_model_from_asset(bundle, &config, opts.load_timeout, source_info.clone()),
+        }
+    })
+}
+
+fn load_with_fallback(
+    opts: &ModelOptions,
+    mut loader: impl FnMut(ComputePlatform) -> Result<Retained<MLModel>, CoreMLError>,
+) -> Result<(Retained<MLModel>, ComputePlatform), CoreMLError> {
+    let platforms: Vec<ComputePlatform> = match &opts.fallback_policy {
+        FallbackPolicy::None => vec![opts.compute_platform],
+        FallbackPolicy::Ordered { order, .. } if order.is_empty() => vec![opts.compute_platform],
+        FallbackPolicy::Ordered { order, .. } => order.clone(),
+    };
+    let mut last_err = None;
+    for (index, &platform) in platforms.iter().enumerate() {
+        match loader(platform) {
+            Ok(model) => {
+                if index > 0 {
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!(
+                        preferred = ?platforms[0],
+                        active = ?platform,
+                        "Core ML model load downgraded compute platform"
+                    );
+                }
+                return Ok((model, platform));
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err.expect("platforms is non-empty"))
+}
+
+fn resolve_or_compile_path(
+    path: &Path,
+    opts: &ModelOptions,
+) -> Result<(PathBuf, bool), CoreMLError> {
+    #[cfg(feature = "cache")]
+    if let Some(cache_cfg) = &opts.cache {
+        let cache = crate::cache::CompiledCache::new(cache_cfg);
+        let model_hash = crate::cache::CompiledCache::hash_path_with_mode(path, cache_cfg.key_mode)?;
+        return cache
+            .get_or_compile(&model_hash, opts, |dest| {
+                compile_and_persist(path, dest, opts.load_timeout)?;
+                Ok::<PathBuf, CoreMLError>(dest.to_path_buf())
+            })
+            .map(|cached| (cached, false))
+            .map_err(|err| match err {
+                crate::cache::CacheError::Io(io_err) => CoreMLError::Io(io_err),
+                crate::cache::CacheError::Compile(compile_err) => compile_err,
+            });
+    }
+    compile_model(path, opts.load_timeout)
+        .map(|temp| (temp, true))
+        .map_err(CoreMLError::Native)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::NativeCoreMLError;
+
+    fn native_error(domain: &str, code: i64) -> CoreMLError {
+        let ml_code = (domain == "com.apple.CoreML").then(|| MLModelErrorCode::from_raw(code));
+        CoreMLError::Native(Box::new(NativeCoreMLError {
+            domain: domain.to_string(),
+            code,
+            ml_code,
+            description: "synthetic error".to_string(),
+            failure_reason: None,
+            recovery_suggestion: None,
+            debug_description: None,
+            underlying_errors: Vec::new(),
+        }))
+    }
+
+    #[test]
+    fn retry_predict_only_on_coreml_generic_errors() {
+        assert!(should_retry_predict_on_fallback(&native_error(
+            "com.apple.CoreML",
+            0
+        )));
+
+        for code in [1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 99] {
+            assert!(
+                !should_retry_predict_on_fallback(&native_error("com.apple.CoreML", code)),
+                "code {code} must not trigger fallback retry"
+            );
+        }
+        assert!(!should_retry_predict_on_fallback(&native_error(
+            "NSPOSIXErrorDomain",
+            0
+        )));
+        assert!(!should_retry_predict_on_fallback(
+            &CoreMLError::BadInputShape("x: expected [1], got [2]".into())
+        ));
+        assert!(!should_retry_predict_on_fallback(&CoreMLError::Timeout(
+            Duration::from_secs(1)
+        )));
+        assert!(!should_retry_predict_on_fallback(&CoreMLError::InvalidInput(
+            "bad input".into()
+        )));
+    }
+
+    #[test]
+    fn remaining_fallback_platforms_advances_without_duplicates() {
+        let order = [
+            ComputePlatform::CpuAndANE,
+            ComputePlatform::CpuAndGpu,
+            ComputePlatform::Cpu,
+        ];
+        assert_eq!(
+            remaining_fallback_platforms(&order, ComputePlatform::CpuAndANE),
+            vec![ComputePlatform::CpuAndGpu, ComputePlatform::Cpu]
+        );
+        assert_eq!(
+            remaining_fallback_platforms(&order, ComputePlatform::CpuAndGpu),
+            vec![ComputePlatform::Cpu]
+        );
+        assert_eq!(
+            remaining_fallback_platforms(&order, ComputePlatform::Cpu),
+            Vec::<ComputePlatform>::new()
+        );
+        assert_eq!(
+            remaining_fallback_platforms(&order, ComputePlatform::All),
+            Vec::<ComputePlatform>::new()
+        );
+
+        let with_dups = [
+            ComputePlatform::CpuAndANE,
+            ComputePlatform::CpuAndGpu,
+            ComputePlatform::CpuAndANE,
+            ComputePlatform::Cpu,
+            ComputePlatform::Cpu,
+        ];
+        assert_eq!(
+            remaining_fallback_platforms(&with_dups, ComputePlatform::CpuAndANE),
+            vec![ComputePlatform::CpuAndGpu, ComputePlatform::Cpu]
+        );
     }
 }

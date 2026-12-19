@@ -1,35 +1,58 @@
-//! Rust-first Core ML inference on macOS.
+//! Rust-first Core ML bindings on macOS using Apple's Objective-C frameworks.
 //!
-//! Compilation and prediction use Apple's public Objective-C interfaces. Models
-//! and native values retain their Core ML objects and do not require Swift.
+//! Legacy v1 wrappers (`mlmodel`, `mlbatchmodel`, `ffi`) are intentionally
+//! omitted on `2.0.0`. Use [`CoreMLModel`] and the top-level modules directly.
 
 #[cfg(not(target_os = "macos"))]
-compile_error!("coreml-rs currently supports macOS only");
+compile_error!("coreml-rs only supports macOS");
 
-mod cache;
-mod callback;
-mod compute_plan;
-mod error;
-mod feature;
-mod memory;
+pub(crate) mod sys;
+
+pub mod batch;
+#[cfg(feature = "cache")]
+pub mod cache;
+pub mod error;
+#[cfg(feature = "metal")]
 pub mod metal;
-mod metrics;
-mod model;
-mod resources;
-pub mod tensor;
+pub mod metrics;
+pub mod mlarray;
+pub mod model;
+pub mod model_cache;
+pub mod options;
+pub mod pool;
+pub mod resources;
+pub mod types;
 
-pub use cache::ModelCache;
-pub use compute_plan::{
-    ComputePlan, PlanBlock, PlanDeviceUsage, PlanFunction, PlanLayer, PlanOperation, PlanStructure,
+// re-exports
+pub use batch::BatchDataSource;
+#[cfg(feature = "cache")]
+pub use cache::{CompiledCache, CACHE_SCHEMA_VERSION};
+pub use error::{
+    CoreMLError, CoreMLLoadError, LoadFailure, LoadSource, MLModelErrorCode, NativeCoreMLError,
+    TimeoutError,
+};
+#[cfg(feature = "metal")]
+pub use metal::{MetalTexture, MetalTextureCache};
+pub use metrics::{HardwareUsage, LatencySummary, MetricsHandle, ModelMetrics, LATENCY_WINDOW};
+pub use mlarray::{MLArray, MLArrayTypeError, MLDataType};
+pub use model::{BackedPredictOutput, CoreMLModel, ModelState};
+pub use model_cache::ModelCache;
+pub use options::{
+    BatchErrorPolicy, CacheConfig, CacheKeyMode, ComputePlatform, FallbackPolicy, ModelOptions,
+    PredictOptions, ReshapeFrequency, SpecializationStrategy,
+};
+pub use pool::{BufferPool, ModelLease, ModelPool, OutputBuffers, PageAlignedBuffer};
+pub use resources::{
+    Capabilities, MemoryPressureEvent, MemoryPressureMonitor, ProcessMemory, ThermalState,
+};
+pub use sys::compute::{
+    ComputeDeviceInfo, ComputeDeviceKind, ComputePlan, ComputePlanSummary, ModelStructureSummary,
+    PlanBlock, PlanDeviceUsage, PlanFunction, PlanLayer, PlanOperation, PlanStructure,
     PlanSubmodel,
 };
-pub use error::{Error, NativeError, Result};
-pub use feature::{DictionaryKey, FeatureValue, Inputs, MultiArray, Outputs, PreparedInputs};
-pub use metrics::{HardwareUsage, LatencySummary, MetricsHandle, ModelMetrics, LATENCY_WINDOW};
-pub use model::{
-    Capabilities, CompiledModel, ComputeDevice, ComputeUnits, FeatureDescription, FeatureType,
-    ImageConstraint, Model, ModelDescription, ModelOptions, PredictionOptions, ShapeConstraint,
-    State, ThermalState,
+pub use types::{
+    ClassLabel, DictionaryConstraint, FeatureDict, FeatureKind, FeatureMap, FeatureSequence,
+    FeatureSpec, FeatureType, FeatureValue, ImageConstraint, ModelDescription, PixelBuffer,
+    PixelFormat, SequenceConstraint, ShapeConstraint, StateConstraint, StateSpec, SurfaceBuffer,
+    TensorInfo,
 };
-pub use resources::{MemoryPressureEvent, MemoryPressureMonitor, ProcessMemory};
-pub use tensor::{DataType, Tensor, TensorElement, TensorError};

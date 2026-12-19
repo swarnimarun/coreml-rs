@@ -1,15 +1,91 @@
-//! Process-wide memory snapshots and system memory-pressure notifications.
-use crate::{Error, Result};
-use block2::RcBlock;
-use dispatch2::{
-    _dispatch_source_type_memorypressure, DispatchObject, DispatchRetained, DispatchSource,
-};
+//! Process-wide memory snapshots, runtime capabilities, thermal state, and
+//! system memory-pressure notifications.
+
 use std::{
     sync::{Arc, Mutex},
     time::Instant,
 };
 
-/// Current process memory, including all code and data, not a model attribution.
+use block2::RcBlock;
+use dispatch2::{
+    _dispatch_source_type_memorypressure, DispatchObject, DispatchRetained, DispatchSource,
+};
+use objc2_foundation::NSProcessInfo;
+
+use crate::error::CoreMLError;
+use crate::sys::availability::macos_version;
+use crate::sys::compute::{available_compute_devices, ComputeDeviceInfo};
+
+/// Current operating system thermal pressure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ThermalState {
+    Nominal,
+    Fair,
+    Serious,
+    Critical,
+    Unknown(isize),
+}
+
+impl From<isize> for ThermalState {
+    fn from(value: isize) -> Self {
+        match value {
+            0 => Self::Nominal,
+            1 => Self::Fair,
+            2 => Self::Serious,
+            3 => Self::Critical,
+            n => Self::Unknown(n),
+        }
+    }
+}
+
+/// Runtime features and system-wide capacity (not per-model hardware usage).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Capabilities {
+    pub macos_version: (u32, u32, u32),
+    pub stateful_prediction: bool,
+    pub cpu_and_neural_engine: bool,
+    pub compute_device_enumeration: bool,
+    /// Core ML compute plans are available on macOS 14.4 and later.
+    pub compute_plan: bool,
+    /// In-memory specifications are supported on macOS 13 and later.
+    pub in_memory_model: bool,
+    /// In-memory ML Program blob mappings require macOS 15 and later.
+    pub in_memory_blobs: bool,
+    pub physical_memory_bytes: u64,
+    pub logical_cpu_count: usize,
+    pub active_cpu_count: usize,
+    /// Current system thermal pressure, not attribution to any single model.
+    pub thermal_state: ThermalState,
+    /// Devices Core ML may use, or `None` when enumeration is unavailable.
+    pub compute_devices: Option<Vec<ComputeDeviceInfo>>,
+}
+
+impl Capabilities {
+    pub fn current() -> Self {
+        let info = NSProcessInfo::processInfo();
+        let v = macos_version();
+        Self {
+            macos_version: v,
+            stateful_prediction: v >= (15, 0, 0),
+            cpu_and_neural_engine: v >= (13, 0, 0),
+            compute_device_enumeration: v >= (14, 0, 0),
+            compute_plan: v >= (14, 4, 0),
+            in_memory_model: v >= (13, 0, 0),
+            in_memory_blobs: v >= (15, 0, 0),
+            physical_memory_bytes: info.physicalMemory(),
+            logical_cpu_count: info.processorCount(),
+            active_cpu_count: info.activeProcessorCount(),
+            thermal_state: ThermalState::from(info.thermalState().0),
+            compute_devices: if v >= (14, 0, 0) {
+                available_compute_devices().ok()
+            } else {
+                None
+            },
+        }
+    }
+}
+
+/// Current process memory, including all code and data (not a model attribution).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProcessMemory {
     pub resident_bytes: u64,
@@ -19,11 +95,11 @@ pub struct ProcessMemory {
 
 impl ProcessMemory {
     /// Read macOS process accounting for the current process.
-    pub fn current() -> Result<Self> {
-        // SAFETY: zero is a valid initial bit pattern for rusage_info_v0.
+    pub fn current() -> Result<Self, CoreMLError> {
+        // SAFETY: zero is a valid initial bit pattern for `rusage_info_v0`.
         let mut info: libc::rusage_info_v0 = unsafe { std::mem::zeroed() };
-        // SAFETY: the v0 flavor writes exactly rusage_info_v0 bytes into the
-        // provided buffer, as documented by proc_pid_rusage.
+        // SAFETY: the v0 flavor writes exactly `rusage_info_v0` bytes into the
+        // provided buffer, as documented by `proc_pid_rusage`.
         let status = unsafe {
             libc::proc_pid_rusage(
                 std::process::id() as libc::c_int,
@@ -32,10 +108,7 @@ impl ProcessMemory {
             )
         };
         if status != 0 {
-            return Err(Error::io(
-                "read process memory",
-                std::io::Error::last_os_error(),
-            ));
+            return Err(CoreMLError::Io(std::io::Error::last_os_error()));
         }
         Ok(Self {
             resident_bytes: info.ri_resident_size,
@@ -97,8 +170,7 @@ impl MemoryPressureMonitor {
         let latest: Arc<Mutex<Option<MemoryPressureEvent>>> = Arc::new(Mutex::new(None));
         let callback_latest = latest.clone();
         let callback = RcBlock::new(move || {
-            // A weak reference avoids a source -> block -> source retain cycle.
-            // The lock keeps the source alive until its event data is read.
+            // Weak reference avoids a source -> block -> source retain cycle.
             let Some(source) = weak_source.upgrade() else {
                 return;
             };
@@ -155,6 +227,14 @@ mod tests {
         let memory = ProcessMemory::current().unwrap();
         assert!(memory.resident_bytes > 0);
         assert!(memory.physical_footprint_bytes > 0);
+    }
+
+    #[test]
+    fn capabilities_reports_system_info() {
+        let caps = Capabilities::current();
+        assert!(caps.physical_memory_bytes > 0);
+        assert!(caps.logical_cpu_count >= 1);
+        assert!(caps.macos_version.0 >= 12);
     }
 
     #[test]

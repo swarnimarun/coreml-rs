@@ -1,11 +1,25 @@
 //! v2 runner for `benchmarks/compare.py`. Run through that driver.
 #[path = "../benchmarks/common.rs"]
 mod common;
+
 use common::{BenchResult, Config, Data, Phase, Sample};
 use coreml_rs::{
-    ComputeUnits, DictionaryKey, FeatureValue, Inputs, Model, ModelOptions, MultiArray, Tensor,
+    BufferPool, ComputePlatform, CoreMLModel, FeatureDict, FeatureMap, FeatureValue, MLArray,
+    MLDataType, ModelOptions, OutputBuffers, PixelBuffer, PredictOptions,
 };
+use ndarray::Array;
 use std::time::Instant;
+
+fn pixel_buffer_from_rgba8(width: usize, height: usize, rgba: &[u8]) -> Result<PixelBuffer, String> {
+    let mut bgra = vec![0u8; rgba.len()];
+    for (dst, src) in bgra.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = src[3];
+    }
+    PixelBuffer::from_bgra(width, height, &bgra)
+}
 
 fn main() -> BenchResult<()> {
     let args: Vec<_> = std::env::args().collect();
@@ -13,7 +27,7 @@ fn main() -> BenchResult<()> {
         if args.len() != 4 {
             return Err("usage: compare_v2 compile <source> <destination>".into());
         }
-        Model::compile(&args[2])?.persist(&args[3])?;
+        CoreMLModel::compile_to(&args[2], &args[3])?;
         return Ok(());
     }
     if args.get(1).map(String::as_str) == Some("validate-original") {
@@ -23,29 +37,45 @@ fn main() -> BenchResult<()> {
         return validate_original(&args[2], &args[3], &args[4], &args[5]);
     }
     let config = Config::parse()?;
-    let units = match config.compute.as_str() {
-        "cpu" => ComputeUnits::CpuOnly,
-        "gpu" => ComputeUnits::CpuAndGpu,
-        "ane" => ComputeUnits::CpuAndNeuralEngine,
+    let compute_platform = match config.compute.as_str() {
+        "cpu" => ComputePlatform::Cpu,
+        "gpu" => ComputePlatform::CpuAndGpu,
+        "ane" => ComputePlatform::CpuAndANE,
         _ => unreachable!(),
     };
-    let model = Model::load(
+    let model = CoreMLModel::load_compiled(
         &config.model,
-        ModelOptions {
-            compute_units: units,
+        &ModelOptions {
+            compute_platform,
             ..Default::default()
         },
     )?;
     let data = Data::new(&config);
-    let tensors: Vec<_> = data
+    let arrays: Vec<FeatureMap> = data
         .inputs
         .iter()
-        .map(|v| Tensor::from_vec(config.shape(), v.clone()))
+        .map(|v| {
+            let mut map = FeatureMap::new();
+            let arr = Array::from_shape_vec(config.shape(), v.clone())
+                .map_err(|e| format!("bad shape: {e}"))?
+                .into_dyn();
+            map.insert(
+                config.input_name().to_string(),
+                FeatureValue::MultiArray(MLArray::from(arr)),
+            );
+            Ok::<_, Box<dyn std::error::Error>>(map)
+        })
         .collect::<Result<_, _>>()?;
-    let mut reusable = MultiArray::from_tensor(&tensors[0])?;
-    let prepared = Inputs::new()
-        .with(config.input_name(), FeatureValue::multi_array(&reusable))
-        .prepare()?;
+    let output_elems: usize = config
+        .shape()
+        .iter()
+        .product::<usize>()
+        .max(1);
+    let pool = BufferPool::new(4);
+    let mut buffers = OutputBuffers::with_pool(pool);
+    buffers.checkout_into(config.output_name(), MLDataType::F32, output_elems)?;
+    let pred = PredictOptions::default();
+
     let mut samples = Vec::with_capacity(config.iterations);
     let total = config
         .warmup
@@ -58,36 +88,43 @@ fn main() -> BenchResult<()> {
             data.order[i - config.warmup]
         };
         let prepare_start = Instant::now();
-        let inputs = match config.phase {
-            Phase::Predict => {
-                let array = MultiArray::from_tensor(&tensors[id])?;
-                Some(Inputs::new().with(config.input_name(), FeatureValue::multi_array(&array)))
-            }
+        let owned_input;
+        let input_ref = match config.phase {
+            Phase::Predict | Phase::Reuse => &arrays[id],
             Phase::EndToEnd => {
-                let tensor = Tensor::from_vec(config.shape(), data.inputs[id].clone())?;
-                let array = MultiArray::from_tensor(&tensor)?;
-                Some(Inputs::new().with(config.input_name(), FeatureValue::multi_array(&array)))
-            }
-            Phase::Reuse => {
-                reusable.update(&tensors[id])?;
-                None
+                let arr = Array::from_shape_vec(config.shape(), data.inputs[id].clone())?.into_dyn();
+                let mut map = FeatureMap::new();
+                map.insert(
+                    config.input_name().to_string(),
+                    FeatureValue::MultiArray(MLArray::from(arr)),
+                );
+                owned_input = map;
+                &owned_input
             }
         };
         let prepare = prepare_start.elapsed();
         let call_start = Instant::now();
-        let output = if let Some(inputs) = inputs.as_ref() {
-            model.predict(inputs)?
+        let (call, output_copy, values) = if config.phase == Phase::Reuse {
+            let out = model.predict_with_buffers(input_ref, &mut buffers, &pred)?;
+            let call = call_start.elapsed();
+            let copy_start = Instant::now();
+            let values = match out.get(config.output_name()) {
+                Some(FeatureValue::MultiArray(arr)) => arr.clone().try_into_f32()?.into_raw_vec_and_offset().0,
+                _ => return Err("missing output multiarray".into()),
+            };
+            (call, copy_start.elapsed(), values)
         } else {
-            model.predict_prepared(&prepared, None)?
+            let out = model.predict(input_ref, &pred)?;
+            let call = call_start.elapsed();
+            let copy_start = Instant::now();
+            let values = match out.get(config.output_name()) {
+                Some(FeatureValue::MultiArray(arr)) => arr.clone().try_into_f32()?.into_raw_vec_and_offset().0,
+                _ => return Err("missing output multiarray".into()),
+            };
+            (call, copy_start.elapsed(), values)
         };
-        let call = call_start.elapsed();
-        let copy_start = Instant::now();
-        let result = output
-            .multi_array(config.output_name())?
-            .to_tensor::<f32>()?;
-        let output_copy = copy_start.elapsed();
         let elapsed = if config.phase == Phase::Predict {
-            call_start.elapsed()
+            call
         } else {
             prepare_start.elapsed()
         };
@@ -98,33 +135,31 @@ fn main() -> BenchResult<()> {
                 prepare,
                 call,
                 output_copy,
-                output: result.as_slice().to_vec(),
+                output: values,
             });
         }
     }
     common::finish(&config, &data, &samples)
 }
 
-// Check that the converted model still agrees with the original image-input
-// classifier on one deterministic RGB image. This is never timed.
 fn validate_original(
     original: &str,
     derived: &str,
     labels: &str,
     compute: &str,
 ) -> BenchResult<()> {
-    let compute_units = match compute {
-        "cpu" => ComputeUnits::CpuOnly,
-        "gpu" => ComputeUnits::CpuAndGpu,
-        "ane" => ComputeUnits::CpuAndNeuralEngine,
+    let compute_platform = match compute {
+        "cpu" => ComputePlatform::Cpu,
+        "gpu" => ComputePlatform::CpuAndGpu,
+        "ane" => ComputePlatform::CpuAndANE,
         _ => return Err("unsupported compute units".into()),
     };
     let options = ModelOptions {
-        compute_units,
+        compute_platform,
         ..Default::default()
     };
-    let original = Model::load(original, options.clone())?;
-    let derived = Model::load(derived, options)?;
+    let original = CoreMLModel::load_compiled(original, &options)?;
+    let derived = CoreMLModel::load_compiled(derived, &options)?;
     let labels = std::fs::read_to_string(labels)?;
     let labels: Vec<_> = labels.lines().collect();
     if labels.len() != 1001 {
@@ -141,27 +176,28 @@ fn validate_original(
         }
         rgba[4 * i + 3] = 255;
     }
-    let image = FeatureValue::image_from_rgba8(224, 224, &rgba)?;
-    let output = original.predict(&Inputs::new().with("image", image))?;
-    let dictionary = output
-        .get("classLabelProbs")
-        .ok_or("original probability output missing")?
-        .as_dictionary()?
-        .ok_or("original probability output is not a dictionary")?;
-    let mut probabilities = std::collections::HashMap::new();
-    for (key, value) in dictionary {
-        match key {
-            DictionaryKey::String(label) => {
-                probabilities.insert(label, value);
-            }
-            _ => return Err("unexpected classifier key".into()),
-        }
-    }
-    let array = MultiArray::from_tensor(&Tensor::from_vec(vec![3, 224, 224], chw)?)?;
-    let output =
-        derived.predict(&Inputs::new().with("image", FeatureValue::multi_array(&array)))?;
-    let tensor = output.multi_array("classLabelProbs")?.to_tensor::<f32>()?;
-    if tensor.as_slice().len() != labels.len() {
+    let pb = pixel_buffer_from_rgba8(224, 224, &rgba)?;
+    let mut img_in = FeatureMap::new();
+    img_in.insert("image".into(), FeatureValue::Image(pb));
+    let pred = PredictOptions::default();
+    let output = original.predict(&img_in, &pred)?;
+    let probabilities = match output.get("classLabelProbs") {
+        Some(FeatureValue::Dictionary(FeatureDict::StringKeys(map))) => map.clone(),
+        other => return Err(format!("expected string->f64 dict, got {other:?}").into()),
+    };
+    let mut arr_in = FeatureMap::new();
+    arr_in.insert(
+        "image".into(),
+        FeatureValue::MultiArray(MLArray::from(
+            Array::from_shape_vec(vec![3, 224, 224], chw)?.into_dyn(),
+        )),
+    );
+    let output = derived.predict(&arr_in, &pred)?;
+    let values = match output.get("classLabelProbs") {
+        Some(FeatureValue::MultiArray(arr)) => arr.clone().try_into_f32()?.into_raw_vec_and_offset().0,
+        _ => return Err("missing classLabelProbs output".into()),
+    };
+    if values.len() != labels.len() {
         return Err("classifier output size mismatch".into());
     }
     let mut counts = std::collections::HashMap::new();
@@ -174,9 +210,7 @@ fn validate_original(
     let mut max_difference = 0.0f32;
     let mut compared = 0;
     let mut total_difference = 0.0f64;
-    for (label, &value) in labels.iter().zip(tensor.as_slice()) {
-        // Duplicate class labels collapse to one dictionary key; that key does
-        // not identify which corresponding vector element Core ML retained.
+    for (label, &value) in labels.iter().zip(&values) {
         if counts[label] != 1 {
             continue;
         }

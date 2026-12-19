@@ -2,8 +2,10 @@
 //! Run: cargo run --release --example stateful
 #[path = "../tests/fixtures/stateful.rs"]
 mod fixture;
-use coreml_rs::{FeatureValue, Inputs, Model, ModelOptions, MultiArray, Tensor};
+
+use coreml_rs::{CoreMLModel, FeatureMap, FeatureValue, MLArray, ModelOptions, PredictOptions};
 use half::f16;
+use ndarray::Array;
 use std::error::Error;
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -16,18 +18,21 @@ fn main() -> Result<(), Box<dyn Error>> {
         package.join("Manifest.json"),
         r#"{"fileFormatVersion":"1.0.0","itemInfoEntries":{"model":{"author":"com.apple.CoreML","description":"model","name":"model.mlmodel","path":"com.apple.CoreML/model.mlmodel"},"weights":{"author":"com.apple.CoreML","description":"weights","name":"weights","path":"com.apple.CoreML/weights"}},"rootModelIdentifier":"model"}"#,
     )?;
-    let compiled = Model::compile(package)?;
-    let model = compiled.load(ModelOptions::default())?;
+    let model = CoreMLModel::load_path(&package, &ModelOptions::default())?;
     let mut state = model.new_state()?;
-    let input = Tensor::from_vec(vec![1], vec![f16::from_f32(1.0)])?;
-    let input = MultiArray::from_tensor(&input)?;
-    let inputs = Inputs::new().with("x", FeatureValue::multi_array(&input));
+    let mut inputs = FeatureMap::new();
+    inputs.insert(
+        "x".into(),
+        FeatureValue::MultiArray(MLArray::from(
+            Array::from_vec(vec![f16::from_f32(1.0)]).into_dyn(),
+        )),
+    );
+    let pred = PredictOptions::default();
     for _ in 0..3 {
-        let output = model.predict_with_state(&inputs, &mut state)?;
-        println!(
-            "accumulator: {}",
-            output.multi_array("y")?.to_tensor::<f16>()?.as_slice()[0]
-        );
+        let output = model.predict_stateful(&inputs, &mut state, &pred)?;
+        if let Some(FeatureValue::MultiArray(arr)) = output.get("y") {
+            println!("accumulator: {}", arr.clone().try_into_f16()?.as_slice().unwrap()[0]);
+        }
     }
     Ok(())
 }

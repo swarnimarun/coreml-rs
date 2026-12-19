@@ -1,10 +1,31 @@
 //! Opt-in integration checks for real, separately downloaded models.
-use coreml_rs::{FeatureValue, Inputs, Model, ModelOptions};
+use coreml_rs::{
+    CoreMLModel, FeatureDict, FeatureMap, FeatureValue, ModelOptions, PixelBuffer, PlanStructure,
+    PredictOptions,
+};
 use image::imageops::FilterType;
+
+fn pixel_buffer_from_rgba8(width: usize, height: usize, rgba: &[u8]) -> PixelBuffer {
+    let mut bgra = vec![0u8; rgba.len()];
+    for (dst, src) in bgra.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = src[3];
+    }
+    PixelBuffer::from_bgra(width, height, &bgra).unwrap()
+}
+
+fn map1(name: &str, value: FeatureValue) -> FeatureMap {
+    let mut map = FeatureMap::new();
+    map.insert(name.to_string(), value);
+    map
+}
 
 #[test]
 #[ignore = "run scripts/download-example-models.sh first; requires Core ML system services"]
 fn apple_models_classify_and_segment_the_sample_image() {
+    let pred = PredictOptions::default();
     for (path, dictionary, width, height) in [
         (
             "demo/models/MobileNetV2FP16.mlmodel",
@@ -20,42 +41,36 @@ fn apple_models_classify_and_segment_the_sample_image() {
         ),
         ("demo/models/DeepLabV3FP16.mlmodel", "", 513, 513),
     ] {
-        let compiled = Model::compile(path).unwrap();
-        let model = compiled.load(ModelOptions::default()).unwrap();
+        let model = CoreMLModel::load_path(path, &ModelOptions::default()).unwrap();
         let image = image::open("demo/models/dog.jpg")
             .unwrap()
             .resize_exact(width, height, FilterType::Triangle)
             .to_rgba8();
-        let feature =
-            FeatureValue::image_from_rgba8(width as usize, height as usize, image.as_raw())
-                .unwrap();
-        let output = model
-            .predict(&Inputs::new().with("image", feature))
-            .unwrap();
+        let pb = pixel_buffer_from_rgba8(width as usize, height as usize, image.as_raw());
+        let output = model.predict(&map1("image", FeatureValue::Image(pb)), &pred).unwrap();
         if dictionary.is_empty() {
-            let mask = output
-                .multi_array("semanticPredictions")
-                .unwrap()
-                .to_tensor::<i32>()
-                .unwrap();
+            let mask = match output.get("semanticPredictions") {
+                Some(FeatureValue::MultiArray(arr)) => arr.clone().try_into_i32().unwrap(),
+                other => panic!("expected i32 mask, got {other:?}"),
+            };
             assert_eq!(mask.shape(), &[height as usize, width as usize]);
             assert!(
-                mask.as_slice().contains(&12),
+                mask.as_slice().unwrap().contains(&12),
                 "dog class absent from segmentation"
             );
         } else {
-            let label = output.get("classLabel").unwrap().as_string().unwrap();
+            let label = match output.get("classLabel") {
+                Some(FeatureValue::String(s)) => s.clone(),
+                other => panic!("expected string label, got {other:?}"),
+            };
             assert!(
                 label.to_lowercase().contains("samoyed"),
                 "unexpected label: {label}"
             );
-            assert!(!output
-                .get(dictionary)
-                .unwrap()
-                .as_dictionary()
-                .unwrap()
-                .unwrap()
-                .is_empty());
+            assert!(matches!(
+                output.get(dictionary),
+                Some(FeatureValue::Dictionary(FeatureDict::StringKeys(dict))) if !dict.is_empty()
+            ));
         }
     }
 }
@@ -69,29 +84,32 @@ fn loads_mlprogram_weights_from_memory() {
     let root = std::path::Path::new("demo/models/FastViTT8F16.mlpackage/Data/com.apple.CoreML");
     let specification = std::fs::read(root.join("model.mlmodel")).unwrap();
     let weights = std::fs::read(root.join("weights/weight.bin")).unwrap();
-    let model = futures_executor::block_on(Model::load_from_memory_with_blobs(
+    let opts = ModelOptions::default();
+    let model = CoreMLModel::load_package(
         specification,
-        [("weights/weight.bin", weights)],
-        ModelOptions::default(),
-    ))
+        vec![("weights/weight.bin".into(), weights)],
+        &opts,
+    )
     .unwrap();
     let image = image::open("demo/models/dog.jpg")
         .unwrap()
         .resize_exact(256, 256, FilterType::Triangle)
         .to_rgba8();
-    let feature = FeatureValue::image_from_rgba8(256, 256, image.as_raw()).unwrap();
-    let input = Inputs::new().with("image", feature);
+    let input = map1(
+        "image",
+        FeatureValue::Image(pixel_buffer_from_rgba8(256, 256, image.as_raw())),
+    );
     for _ in 0..3 {
-        let output = model.predict(&input).unwrap();
-        let label = output.get("classLabel").unwrap().as_string().unwrap();
+        let output = model.predict(&input, &PredictOptions::default()).unwrap();
+        let label = match output.get("classLabel") {
+            Some(FeatureValue::String(s)) => s.clone(),
+            other => panic!("expected string label, got {other:?}"),
+        };
         assert!(
             label.to_lowercase().contains("samoyed"),
             "unexpected label: {label}"
         );
     }
-    let plan = futures_executor::block_on(model.compute_plan()).unwrap();
-    assert!(matches!(
-        plan.structure,
-        coreml_rs::PlanStructure::Program { .. }
-    ));
+    let plan = model.compute_plan_detailed(&opts).unwrap();
+    assert!(matches!(plan.structure, PlanStructure::Program { .. }));
 }

@@ -1,8 +1,10 @@
 //! Render the integer output of Apple's DeepLabV3 into a color mask.
 //! Run: cargo run --release --example segment -- MODEL IMAGE OUTPUT.png
-use coreml_rs::{FeatureValue, Inputs, Model, ModelOptions};
+use coreml_rs::{
+    CoreMLModel, FeatureKind, FeatureMap, FeatureValue, ModelOptions, PixelBuffer, PredictOptions,
+};
 use image::{imageops::FilterType, Rgb, RgbImage};
-use std::{error::Error, path::Path};
+use std::error::Error;
 
 const LABELS: [&str; 21] = [
     "background",
@@ -28,55 +30,56 @@ const LABELS: [&str; 21] = [
     "tv or monitor",
 ];
 
+fn pixel_buffer_from_rgba8(width: usize, height: usize, rgba: &[u8]) -> Result<PixelBuffer, String> {
+    let mut bgra = vec![0u8; rgba.len()];
+    for (dst, src) in bgra.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = src[3];
+    }
+    PixelBuffer::from_bgra(width, height, &bgra)
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().collect();
     if args.len() != 4 {
         return Err("usage: segment <DeepLabV3 model> <image> <output.png>".into());
     }
-    let compiled = if Path::new(&args[1])
-        .extension()
-        .is_some_and(|s| s == "mlmodelc")
-    {
-        None
-    } else {
-        Some(Model::compile(&args[1])?)
-    };
-    let path = compiled
-        .as_ref()
-        .map(|c| c.path())
-        .unwrap_or_else(|| Path::new(&args[1]));
-    let model = Model::load(path, ModelOptions::default())?;
-    let description = model.description();
-    let input = description
+    let model = CoreMLModel::load_path(&args[1], &ModelOptions::default())?;
+    let desc = model.description();
+    let (input_name, size) = desc
         .inputs
         .iter()
-        .find(|v| v.image.is_some())
+        .find_map(|(name, spec)| match &spec.kind {
+            FeatureKind::Image(c) => Some((name.as_str(), c)),
+            _ => None,
+        })
         .ok_or("model has no image input")?;
-    let size = input.image.as_ref().unwrap();
     let (width, height) = (u32::try_from(size.width)?, u32::try_from(size.height)?);
     let image = image::open(&args[2])?
         .resize_exact(width, height, FilterType::Triangle)
         .to_rgba8();
-    let inputs = Inputs::new().with(
-        &input.name,
-        FeatureValue::image_from_rgba8(width as usize, height as usize, image.as_raw())?,
-    );
-    let output = model.predict(&inputs)?;
-    let mask = output
-        .multi_array("semanticPredictions")?
-        .to_tensor::<i32>()?;
+    let pb = pixel_buffer_from_rgba8(width as usize, height as usize, image.as_raw())?;
+    let mut inputs = FeatureMap::new();
+    inputs.insert(input_name.to_string(), FeatureValue::Image(pb));
+
+    let output = model.predict(&inputs, &PredictOptions::default())?;
+    let mask = match output.get("semanticPredictions") {
+        Some(FeatureValue::MultiArray(arr)) => arr.clone().try_into_i32()?,
+        other => return Err(format!("expected i32 mask, got {other:?}").into()),
+    };
     if mask.shape() != [height as usize, width as usize] {
         return Err("unexpected mask shape".into());
     }
     let mut pixels = RgbImage::new(width, height);
     let mut counts = [0usize; 21];
-    for (pixel, &class) in pixels.pixels_mut().zip(mask.as_slice()) {
+    for (pixel, &class) in pixels.pixels_mut().zip(mask.as_slice().ok_or("non-contiguous mask")?) {
         let class = usize::try_from(class)?;
         if class >= counts.len() {
             return Err("model returned an unknown class".into());
         }
         counts[class] += 1;
-        // Deterministic visualization colors, not the model's training palette.
         *pixel = if class == 0 {
             Rgb([0, 0, 0])
         } else {

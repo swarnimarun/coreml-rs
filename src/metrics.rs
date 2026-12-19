@@ -19,13 +19,12 @@ pub struct ModelMetrics {
     pub in_flight: u64,
     pub batch_items: u64,
     pub elapsed: Duration,
-    /// Time spent configuring and loading this instance, including the wait
-    /// for Core ML's asynchronous in-memory loader when applicable.
+    /// Time spent configuring and loading this instance.
     pub load_duration: Duration,
     /// Monotonic timestamps, suitable for calculating elapsed time in-process.
     pub last_started: Option<Instant>,
     pub last_completed: Option<Instant>,
-    /// Time since the last request finished, or None while active / never used.
+    /// Time since the last request finished, or `None` while active or never used.
     pub idle_for: Option<Duration>,
     /// Percentiles of the most recent completed requests, including failures.
     pub latency: Option<LatencySummary>,
@@ -56,20 +55,23 @@ struct MetricsState {
     recent: VecDeque<Duration>,
 }
 
-/// A thread-safe observer that remains usable while a prediction is in progress.
+/// A thread-safe observer that remains usable while predictions are in progress.
 #[derive(Clone, Default, Debug)]
 pub struct MetricsHandle(Arc<Mutex<MetricsState>>);
+
 impl MetricsHandle {
     pub(crate) fn with_load_duration(duration: Duration) -> Self {
         let metrics = Self::default();
         metrics.lock().counters.load_duration = duration;
         metrics
     }
+
     fn lock(&self) -> MutexGuard<'_, MetricsState> {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+
     pub fn snapshot(&self) -> ModelMetrics {
         let (mut metrics, mut values) = {
             let state = self.lock();
@@ -97,6 +99,7 @@ impl MetricsHandle {
         }
         metrics
     }
+
     pub(crate) fn idle_for_eviction(&self, inserted_at: Instant) -> Option<Duration> {
         let state = self.lock();
         if state.counters.in_flight != 0 {
@@ -111,6 +114,7 @@ impl MetricsHandle {
             )
         }
     }
+
     pub(crate) fn start(&self, items: u64) -> Measurement {
         let start = Instant::now();
         let mut state = self.lock();
@@ -126,16 +130,19 @@ impl MetricsHandle {
         }
     }
 }
+
 pub(crate) struct Measurement {
     metrics: MetricsHandle,
     start: Instant,
     success: bool,
 }
+
 impl Measurement {
-    pub fn success(&mut self) {
+    pub(crate) fn success(&mut self) {
         self.success = true;
     }
 }
+
 impl Drop for Measurement {
     fn drop(&mut self) {
         let finished = Instant::now();
@@ -144,9 +151,9 @@ impl Drop for Measurement {
         let m = &mut state.counters;
         m.in_flight = m.in_flight.saturating_sub(1);
         if self.success {
-            m.completed = m.completed.saturating_add(1)
+            m.completed = m.completed.saturating_add(1);
         } else {
-            m.failed = m.failed.saturating_add(1)
+            m.failed = m.failed.saturating_add(1);
         }
         m.elapsed = m.elapsed.saturating_add(elapsed);
         m.last_completed = Some(finished);
@@ -160,6 +167,7 @@ impl Drop for Measurement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn observer_sees_active_and_failed_calls() {
         let metrics = MetricsHandle::default();
@@ -182,6 +190,7 @@ mod tests {
         assert!(after.idle_for.is_some());
         assert_eq!(after.latency.unwrap().samples, 1);
     }
+
     #[test]
     fn nearest_rank_percentiles_are_correct() {
         let metrics = MetricsHandle::default();
@@ -194,6 +203,7 @@ mod tests {
         assert_eq!(latency.p95, Duration::from_millis(95));
         assert_eq!(latency.p99, Duration::from_millis(99));
     }
+
     #[test]
     fn recent_latency_window_is_bounded() {
         let metrics = MetricsHandle::default();
